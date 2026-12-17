@@ -60,7 +60,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
     private var embeddedShownFor: URL?
     /// Що повертає ⌘Z: видалені в Кошик або переміщені у «Відсортовано» файли.
     /// Один запис — одна дія (напр. пара RAW+JPEG з .xmp або всі позначені фото разом).
-    private var undoStack: [[(original: URL, movedTo: URL)]] = []
+    private var undoStack: [[Sorter.Transfer]] = []
+    private var undoInProgress = false
     /// Поворот кожного фото на екрані (L / R), поки програма відкрита.
     private var rotations: [URL: Int] = [:]
     private var listingToken = UUID()
@@ -70,17 +71,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
     private var isNetworkFolder = false
     /// Фото, яке зараз завантажується з мережі (поки на екрані розмите прев'ю).
     private var networkLoading: URL?
-    /// Маленькі прев'ю з мережі: не більше двох читань одразу, непотрібні скасовуються.
-    private let quickQueue: OperationQueue = {
-        let q = OperationQueue()
-        q.name = "FstnView.networkQuick"
-        q.maxConcurrentOperationCount = 2
-        q.qualityOfService = .userInteractive
-        return q
-    }()
     /// Оцінки й мітки кадрів (прочитані з XMP), щоб не читати файл щоразу.
     private var marks: [URL: PhotoMark] = [:]
-    private let markQueue = DispatchQueue(label: "fstn.marks", qos: .userInitiated)
+    nonisolated static let fileQueue = DispatchQueue(label: "fstn.files", qos: .userInitiated)
     /// Зум, з яким показати наступне фото (гортання в збільшеному вигляді).
     private var pendingView: ImageCanvasView.ViewState?
     private let loader = ImageLoader.shared
@@ -472,6 +465,14 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
 
     var groupsPairs: Bool { UserDefaults.standard.bool(forKey: Self.groupPairsKey) }
 
+    // За неоднозначного збігу не можна автоматично видаляти жоден сусідній файл.
+    static func rawJPEGPair(in group: [URL]) -> (raw: URL, jpg: URL)? {
+        let raws = group.filter(ImageLoader.isRaw)
+        let jpegs = group.filter { ["jpg", "jpeg"].contains($0.pathExtension.lowercased()) }
+        guard raws.count == 1, jpegs.count == 1 else { return nil }
+        return (raws[0], jpegs[0])
+    }
+
     /// Будує `files` з `allFiles`: RAW з JPEG-парою ховається, JPEG стає одним кадром.
     private func regroup() {
         var groups: [String: [URL]] = [:]
@@ -485,8 +486,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         var pairs: [URL: URL] = [:]
         var hidden = Set<URL>()
         for group in groups.values where group.count > 1 {
-            guard let raw = group.first(where: ImageLoader.isRaw),
-                  let jpg = group.first(where: { !ImageLoader.isRaw($0) }) else { continue }
+            guard let (raw, jpg) = Self.rawJPEGPair(in: group) else { continue }
             pairs[jpg] = raw
             hidden.insert(raw)
         }
@@ -545,6 +545,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         rawShownFor = nil
         rawDeveloping = nil
         embeddedShownFor = nil
+        fullPrefetch?.cancel()
+        loader.quickQueue.cancelAllOperations()
         loader.cancelDeveloped(keeping: [])
 
         if let hit = loader.cached(url) {
@@ -568,7 +570,6 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
                 updateOverlay()
                 // Швидке гортання: прев'ю фото, яке вже проминули, не читаємо — інакше десятки
                 // мережевих читань змагаються з поточним фото
-                quickQueue.cancelAllOperations()
                 let quickOp = BlockOperation()
                 quickOp.addExecutionBlock { [weak self, weak quickOp] in
                     guard quickOp?.isCancelled == false else { return }
@@ -579,7 +580,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
                         if let quick { self.showQuick(quick) }
                     }
                 }
-                quickQueue.addOperation(quickOp)
+                loader.quickQueue.addOperation(quickOp)
             }
             if fromCloud {
                 // Вміст ще в хмарі: замість «зависання» пояснюємо, що фото завантажується
@@ -871,7 +872,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
 
     private func loadMark(for url: URL) {
         let source = markSource(url)
-        markQueue.async { [weak self] in
+        Self.fileQueue.async { [weak self] in
             let mark = Ratings.read(source)
             DispatchQueue.main.async {
                 guard let self, self.marks[url] == nil else { return }
@@ -891,44 +892,36 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         changeMark { $0.label = $0.label == label ? nil : label }
     }
 
-    /// Якщо оцінку кадру ще не прочитано, читаємо її у фоні (а не в головному потоці:
-    /// на мережевому диску це зупиняло б вікно) і лише тоді міняємо.
     private func changeMark(_ change: @escaping (inout PhotoMark) -> Void) {
         guard files.indices.contains(index) else { return }
         let url = files[index]
-        if var mark = marks[url] {
-            change(&mark)
-            applyMark(mark, to: url)
-            return
-        }
-        let source = markSource(url)
-        markQueue.async { [weak self] in
-            let read = Ratings.read(source)
-            DispatchQueue.main.async {
-                guard let self, self.allFiles.contains(url) else { return }
-                var mark = self.marks[url] ?? read
-                change(&mark)
-                self.applyMark(mark, to: url)
+        let targets = markTargets(url)
+        guard transferring.isDisjoint(with: targets) else { NSSound.beep(); return }
+        Self.enqueueMark(source: markSource(url), targets: targets, change: change) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let mark):
+                for u in targets { self.marks[u] = mark }
+                self.updateOverlay()
+            case .failure(let error):
+                for u in targets { self.marks[u] = nil }
+                self.updateOverlay()
+                self.showError(L("Не вдалося зберегти оцінку"), error)
             }
         }
     }
 
-    private func applyMark(_ mark: PhotoMark, to url: URL) {
-        let old = marks[url]
-        let targets = markTargets(url)
-        for u in targets { marks[u] = mark }
-        updateOverlay()
-        markQueue.async { [weak self] in
-            do {
+    // Переміщення не має вклинитися між читанням оцінки та записом XMP.
+    nonisolated static func enqueueMark(source: URL, targets: [URL], change: @escaping (inout PhotoMark) -> Void,
+                                        completion: @escaping (Result<PhotoMark, Error>) -> Void) {
+        fileQueue.async {
+            let result = Result {
+                var mark = Ratings.read(source)
+                change(&mark)
                 try Ratings.write(mark, to: targets)
-            } catch {
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    for u in targets { self.marks[u] = old }
-                    self.updateOverlay()
-                    self.showError(L("Не вдалося зберегти оцінку"), error)
-                }
+                return mark
             }
+            DispatchQueue.main.async { completion(result) }
         }
     }
 
@@ -1028,8 +1021,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
     /// Пара до фото: файл з тим самим іменем, але іншим розширенням, якщо один із них RAW
     /// (IMG_3447.CR3 + IMG_3447.JPG). Видаляються і відновлюються разом.
     private func companions(of url: URL) -> [URL] {
-        let isRaw = ImageLoader.isRaw(url)
-        return (sameName[Self.nameKey(url)] ?? []).filter { $0 != url && ImageLoader.isRaw($0) != isRaw }
+        guard let group = sameName[Self.nameKey(url)], group.count > 1,
+              let (raw, jpg) = Self.rawJPEGPair(in: group) else { return [] }
+        if url == raw { return [jpg] }
+        return url == jpg ? [raw] : []
     }
 
     /// «папка/ім'я без розширення» — однакове у RAW і JPEG одного кадру.
@@ -1047,7 +1042,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
     /// вже у фоні (на мережевому диску це звернення до сервера).
     private func framePhotos(_ url: URL) -> [URL] { [url] + companions(of: url) }
 
-    private static func withSidecars(_ photos: [URL]) -> [URL] {
+    nonisolated private static func withSidecars(_ photos: [URL]) -> [URL] {
         let sidecars = Set(photos.map(Ratings.sidecar(for:))).filter { FileManager.default.fileExists(atPath: $0.path) }
         return photos + sidecars.sorted { $0.path < $1.path }
     }
@@ -1055,15 +1050,18 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
     /// Переміщує кадр (фото, пару RAW+JPEG і .xmp) в Кошик і показує наступне.
     private func moveToTrash(_ url: URL) {
         // Кадр уже видаляється або переноситься — друге натискання не має слати його в Кошик ще раз
-        guard !transferring.contains(url) else { return }
-        transferring.insert(url)
         let photos = framePhotos(url)
-        transferQueue.async { [weak self] in
+        guard transferring.isDisjoint(with: photos) else { return }
+        transferring.formUnion(photos)
+        Self.fileQueue.async { [weak self] in
           let group = Self.withSidecars(photos)
+          // recycle повертається до завершення операції. Призупиняємо тільки файлову чергу.
+          Self.fileQueue.suspend()
           NSWorkspace.shared.recycle(group) { [weak self] trashed, error in
+            defer { Self.fileQueue.resume() }
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.transferring.remove(url)
+                self.transferring.subtract(photos)
                 let moved = group.compactMap { original in trashed[original].map { (original: original, movedTo: $0) } }
                 if !moved.isEmpty { self.undoStack.append(moved) }
                 if let error {
@@ -1111,9 +1109,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func deletePermanently(_ url: URL, group: [URL]) {
-        guard !transferring.contains(url) else { return }
-        transferring.insert(url)
-        transferQueue.async { [weak self] in
+        guard transferring.isDisjoint(with: group) else { return }
+        transferring.formUnion(group)
+        Self.fileQueue.async { [weak self] in
             var removed = Set<URL>()
             var failure: Error?
             for file in group {
@@ -1126,7 +1124,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
             }
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.transferring.remove(url)
+                self.transferring.subtract(group)
                 if let failure { self.showError(L("Не вдалося видалити «%@»", url.lastPathComponent), failure) }
                 if !removed.isEmpty {
                     self.removeFromList(removed)
@@ -1169,33 +1167,34 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    var canUndo: Bool { !undoStack.isEmpty }
+    var canUndo: Bool { !undoInProgress && !undoStack.isEmpty }
 
     /// ⌘Z: повертає останнє видалене (з Кошика) або переміщене (з «Відсортовано») на старе місце.
     func undo() {
-        guard let group = undoStack.popLast() else { NSSound.beep(); return }
-        // Повернення файлів — у фоні: між дисками це копіювання
-        transferQueue.async { [weak self] in
-            var restored: [URL] = []
-            var failures: [(URL, Error)] = []
-            for item in group {
-                do {
-                    try FileManager.default.moveItem(at: item.movedTo, to: item.original)
-                    restored.append(item.original)
-                } catch {
-                    failures.append((item.original, error))
-                }
-            }
+        guard canUndo else { NSSound.beep(); return }
+        undoInProgress = true
+        // Поки триває відновлення, нові операції можуть доповнити стек.
+        let position = undoStack.count - 1
+        let group = undoStack[position]
+        Self.fileQueue.async { [weak self] in
+            let result = Sorter.rollback(group, mode: .move)
             DispatchQueue.main.async {
                 guard let self else { return }
-                for (url, error) in failures { self.showError(L("Не вдалося відновити «%@»", url.lastPathComponent), error) }
-                self.showRestored(restored, from: group.map { $0.movedTo.deletingLastPathComponent() })
+                self.undoInProgress = false
+                if result.failures.isEmpty {
+                    self.undoStack.remove(at: position)
+                } else {
+                    self.undoStack[position] = result.failures.map { $0.item }
+                    self.showError(L("Не вдалося відновити всі файли. Повторіть ⌘Z після усунення помилки."),
+                                   Sorter.RollbackFailure(cause: nil, failures: result.failures))
+                }
+                self.showRestored(result.restored, from: group.map { $0.movedTo.deletingLastPathComponent() })
             }
         }
     }
 
     private func showRestored(_ restored: [URL], from folders: [URL]) {
-        guard let first = restored.first else { return }
+        guard let first = restored.first(where: { $0.pathExtension.lowercased() != "xmp" }) else { return }
         foldersChanged(folders + [first.deletingLastPathComponent()])
         // Повертаємо у список, якщо переглядаємо ту саму папку
         let folder = first.deletingLastPathComponent().standardizedFileURL.path
@@ -1223,38 +1222,44 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         return Sorter.destination(for: url).lastPathComponent
     }
 
-    /// Перенесення файлів іде у фоні по черзі: копіювання на інший диск чи фото з хмари не заморожує вікно.
-    private let transferQueue = DispatchQueue(label: "fstn.transfer", qos: .userInitiated)
     /// Кадри, які зараз переносяться, — щоб повторне M чи Delete не чіпали їх удруге.
     private var transferring = Set<URL>()
+
+    private func recordMove(_ done: [Sorter.Transfer]) {
+        undoStack.append(done)
+        removeFromList(Set(done.map { $0.original }))
+    }
 
     /// M — перемістити поточне фото (з парою і .xmp), C — скопіювати.
     func sendCurrent(_ mode: Sorter.Mode) {
         guard files.indices.contains(index) else { return }
         let url = files[index]
-        guard !transferring.contains(url) else { return }
         let photos = framePhotos(url)
-        transferring.insert(url)
+        guard transferring.isDisjoint(with: photos) else { return }
+        transferring.formUnion(photos)
         // Перенесення затягнулось (інший диск, хмара) — показуємо, що воно йде
         let slow = DispatchWorkItem { [weak self] in self?.flash(mode == .move ? L("Переміщення…") : L("Копіювання…")) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: slow)
-        transferQueue.async { [weak self] in
+        Self.fileQueue.async { [weak self] in
             // Папку призначення і .xmp шукаємо тут, у фоні: на мережевому диску це звернення до сервера
             let folder = Sorter.destination(for: url)
             let result = Result { try Sorter.transfer(Self.withSidecars(photos), to: folder, mode: mode) }
             DispatchQueue.main.async {
                 slow.cancel()
                 guard let self else { return }
-                self.transferring.remove(url)
+                self.transferring.subtract(photos)
                 switch result {
                 case .success(let done):
                     if mode == .move {
-                        self.undoStack.append(done.map { (original: $0.original, movedTo: $0.moved) })
-                        self.removeFromList(Set(done.map { $0.original }))
+                        self.recordMove(done)
                     }
                     self.flash(mode == .move ? L("Переміщено в «%@»", folder.lastPathComponent) : L("Скопійовано в «%@»", folder.lastPathComponent))
                     self.foldersChanged([folder, url.deletingLastPathComponent()])
                 case .failure(let error):
+                    if let rollback = error as? Sorter.RollbackFailure {
+                        if mode == .move { self.recordMove(rollback.failures.map { $0.item }) }
+                        self.foldersChanged([folder, url.deletingLastPathComponent()])
+                    }
                     self.showError(L("Не вдалося перенести «%@»", url.lastPathComponent), error)
                 }
             }
@@ -1266,19 +1271,23 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
 
     /// «Перемістити позначені…»: усі фото з потрібною оцінкою або міткою — одним махом.
     func sendMarked() {
-        guard !files.isEmpty, !isShowingSheet else { return }
+        guard let first = files.first, !isShowingSheet else { return }
         let frames = files
         let missing = frames.filter { marks[$0] == nil }
         let sources = missing.map(markSource)
         if !missing.isEmpty { flash(L("Читання оцінок…")) }
-        markQueue.async { [weak self] in
+        Self.fileQueue.async { [weak self] in
             let found = sources.map(Ratings.read)
+            let folder = Sorter.destination(for: first)
             DispatchQueue.main.async {
                 guard let self else { return }
                 for (u, m) in zip(missing, found) where self.marks[u] == nil { self.marks[u] = m }
                 self.flashText = nil
                 self.updateOverlay()
-                self.showSortDialog(frames: frames.filter { self.files.contains($0) })
+                let current = Set(self.files)
+                let remaining = frames.filter(current.contains)
+                guard !remaining.isEmpty, !self.isShowingSheet else { return }
+                self.showSortDialog(frames: remaining, folder: folder)
             }
         }
     }
@@ -1288,7 +1297,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         rule < 5 ? mark.rating >= rule + 1 : mark.label == ColorLabel.allCases[rule - 5]
     }
 
-    private func showSortDialog(frames: [URL]) {
+    private func showSortDialog(frames: [URL], folder: URL) {
         let rule = NSPopUpButton()
         for r in 1...5 { rule.addItem(withTitle: L("%@ і вище", String(repeating: "★", count: r))) }
         for label in ColorLabel.allCases { rule.addItem(withTitle: L("Мітка: %@", label.title)) }
@@ -1297,21 +1306,35 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         mode.addItems(withTitles: [L("Перемістити"), L("Скопіювати")])
         mode.selectItem(at: UserDefaults.standard.bool(forKey: Self.sortModeKey) ? 1 : 0)
         let count = NSTextField(labelWithString: "")
-        let folder = frames.first.map(Sorter.destination(for:))
-        let whereLabel = NSTextField(labelWithString: L("Куди: %@", (folder?.path as NSString?)?.abbreviatingWithTildeInPath ?? ""))
+        let whereLabel = NSTextField(labelWithString: L("Куди: %@", (folder.path as NSString).abbreviatingWithTildeInPath))
         whereLabel.lineBreakMode = .byTruncatingMiddle
         whereLabel.textColor = .secondaryLabelColor
 
-        func selected() -> [URL] { frames.filter { matches(marks[$0] ?? PhotoMark(), rule: rule.indexOfSelectedItem) } }
+        func selected() -> [[URL]] {
+            var busy = transferring
+            return frames.compactMap { url in
+                guard matches(marks[url] ?? PhotoMark(), rule: rule.indexOfSelectedItem) else { return nil }
+                let photos = framePhotos(url)
+                guard busy.isDisjoint(with: photos) else { return nil }
+                busy.formUnion(photos)
+                return photos
+            }
+        }
         let alert = NSAlert()
         alert.messageText = L("Перемістити позначені фото")
         alert.addButton(withTitle: L("Перемістити"))
         alert.addButton(withTitle: L("Скасувати")).keyEquivalent = "\u{1b}"
-        let refresh = { [weak self] in
-            guard let self else { return }
+        let refresh = {
             let chosen = selected()
-            let fileCount = chosen.reduce(0) { $0 + Self.withSidecars(self.framePhotos($1)).count }
-            count.stringValue = L("Підходить: %d фото (%d файлів)", chosen.count, fileCount)
+            let selection = rule.indexOfSelectedItem
+            count.stringValue = L("Підходить: %d фото (…)", chosen.count)
+            DispatchQueue.global(qos: .userInitiated).async {
+                let fileCount = chosen.reduce(0) { $0 + Self.withSidecars($1).count }
+                DispatchQueue.main.async {
+                    guard rule.indexOfSelectedItem == selection else { return }
+                    count.stringValue = L("Підходить: %d фото (%d файлів)", chosen.count, fileCount)
+                }
+            }
             alert.buttons.first?.title = mode.indexOfSelectedItem == 1 ? L("Скопіювати") : L("Перемістити")
             alert.buttons.first?.isEnabled = !chosen.isEmpty
         }
@@ -1342,22 +1365,19 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
             self.window?.makeFirstResponder(self.canvas)
             UserDefaults.standard.set(rule.indexOfSelectedItem, forKey: Self.sortRuleKey)
             UserDefaults.standard.set(mode.indexOfSelectedItem == 1, forKey: Self.sortModeKey)
-            guard response == .alertFirstButtonReturn, let folder else { return }
+            guard response == .alertFirstButtonReturn else { return }
             self.transferMarked(selected(), to: folder, mode: mode.indexOfSelectedItem == 1 ? .copy : .move)
         }
         if let window { alert.beginSheetModal(for: window, completionHandler: handle) } else { handle(alert.runModal()) }
     }
 
-    private func transferMarked(_ frames: [URL], to folder: URL, mode: Sorter.Mode) {
-        // Кадри, які вже переносяться чи видаляються, пропускаємо; решту блокуємо до кінця перенесення
-        let frames = frames.filter { !transferring.contains($0) }
-        guard !frames.isEmpty else { return }
-        let busy = Set(frames)
+    private func transferMarked(_ groups: [[URL]], to folder: URL, mode: Sorter.Mode) {
+        guard !groups.isEmpty else { return }
+        let busy = Set(groups.joined())
         transferring.formUnion(busy)
-        let groups = frames.map(framePhotos)
         flash(mode == .move ? L("Переміщення…") : L("Копіювання…"))
-        transferQueue.async { [weak self] in
-            var done: [(original: URL, moved: URL)] = []
+        Self.fileQueue.async { [weak self] in
+            var done: [Sorter.Transfer] = []
             var failure: (URL, Error)?
             var frameCount = 0
             for photos in groups {
@@ -1365,6 +1385,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
                     done += try Sorter.transfer(Self.withSidecars(photos), to: folder, mode: mode)
                     frameCount += 1
                 } catch {
+                    if mode == .move, let rollback = error as? Sorter.RollbackFailure {
+                        done += rollback.failures.map { $0.item }
+                    }
                     failure = (photos[0], error)
                     break
                 }
@@ -1373,8 +1396,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
                 guard let self else { return }
                 self.transferring.subtract(busy)
                 if mode == .move, !done.isEmpty {
-                    self.undoStack.append(done.map { (original: $0.original, movedTo: $0.moved) })
-                    self.removeFromList(Set(done.map { $0.original }))
+                    self.recordMove(done)
                 }
                 self.flash(mode == .move ? L("Переміщено %d фото в «%@»", frameCount, folder.lastPathComponent)
                                          : L("Скопійовано %d фото в «%@»", frameCount, folder.lastPathComponent))

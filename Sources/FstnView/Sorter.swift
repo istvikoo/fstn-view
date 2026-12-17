@@ -4,6 +4,37 @@ import AppKit
 enum Sorter {
     enum Mode { case move, copy }
 
+    typealias Transfer = (original: URL, movedTo: URL)
+
+    struct RollbackFailure: LocalizedError {
+        let cause: Error?
+        let failures: [(item: Transfer, error: Error)]
+
+        var errorDescription: String? {
+            let details = failures.map { "\($0.item.movedTo.path) — \($0.error.localizedDescription)" }
+            return ([cause?.localizedDescription, L("Не вдалося скасувати операцію для файлів")].compactMap { $0 } + details)
+                .joined(separator: "\n")
+        }
+    }
+
+    static func rollback(_ items: [Transfer], mode: Mode) -> (restored: [URL], failures: [(item: Transfer, error: Error)]) {
+        var restored: [URL] = []
+        var failures: [(Transfer, Error)] = []
+        for item in items {
+            do {
+                if mode == .move {
+                    try FileManager.default.moveItem(at: item.movedTo, to: item.original)
+                    restored.append(item.original)
+                } else {
+                    try FileManager.default.removeItem(at: item.movedTo)
+                }
+            } catch {
+                failures.append((item, error))
+            }
+        }
+        return (restored, failures)
+    }
+
     private static let folderKey = "sortFolderPath"
 
     /// Обрана користувачем папка; nil — підпапка «Відсортовано» в поточній папці.
@@ -34,7 +65,7 @@ enum Sorter {
     /// Наявні файли не перезаписує: група отримує спільний номер «IMG_0001 (2).JPG», «IMG_0001 (2).CR3».
     /// Якщо щось не вдалося — уже перенесене повертається назад, і помилка йде далі.
     /// Повертає пари (звідки, куди).
-    static func transfer(_ group: [URL], to folder: URL, mode: Mode) throws -> [(original: URL, moved: URL)] {
+    static func transfer(_ group: [URL], to folder: URL, mode: Mode) throws -> [Transfer] {
         let fm = FileManager.default
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
 
@@ -46,7 +77,7 @@ enum Sorter {
         var n = 1
         while group.contains(where: { fm.fileExists(atPath: target($0, n).path) }) { n += 1 }
 
-        var done: [(original: URL, moved: URL)] = []
+        var done: [Transfer] = []
         do {
             for url in group {
                 let to = target(url, n)
@@ -55,9 +86,8 @@ enum Sorter {
                 done.append((url, to))
             }
         } catch {
-            for item in done.reversed() {
-                if mode == .move { try? fm.moveItem(at: item.moved, to: item.original) } else { try? fm.removeItem(at: item.moved) }
-            }
+            let failures = rollback(done.reversed(), mode: mode).failures
+            if !failures.isEmpty { throw RollbackFailure(cause: error, failures: failures) }
             throw error
         }
         return done

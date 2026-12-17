@@ -142,15 +142,9 @@ final class ImageLoader {
     /// Уже прочитаний вміст фото з мережевого диска (для мініатюри — без нового читання).
     static func networkData(_ url: URL) -> Data? { networkBytes.object(forKey: url as NSURL) as Data? }
 
-    /// Джерело для декодування: з уже прочитаних байтів, або (wholeFile) прочитати файл цілком
-    /// одним шматком — через мережу це помітно швидше, ніж дрібні читання ImageIO.
-    private static func source(for url: URL, wholeFile: Bool = false) -> CGImageSource? {
+    private static func source(for url: URL, data: Data? = nil) -> CGImageSource? {
         let options = [kCGImageSourceShouldCache: false] as CFDictionary
-        if let data = networkBytes.object(forKey: url as NSURL) {
-            return CGImageSourceCreateWithData(data, options)
-        }
-        if wholeFile, let data = try? Data(contentsOf: url) {
-            networkBytes.setObject(data as NSData, forKey: url as NSURL, cost: data.count)
+        if let data = data ?? networkData(url) {
             return CGImageSourceCreateWithData(data as CFData, options)
         }
         return CGImageSourceCreateWithURL(url as CFURL, options)
@@ -212,6 +206,15 @@ final class ImageLoader {
         return Int(side)
     }()
 
+    /// Маленькі прев'ю: не більше двох читань одразу, непотрібні скасовуються.
+    let quickQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "FstnView.quick"
+        q.maxConcurrentOperationCount = 2
+        q.qualityOfService = .userInteractive
+        return q
+    }()
+
     private let queue: OperationQueue = {
         let q = OperationQueue()
         q.name = "FstnView.decode"
@@ -243,8 +246,6 @@ final class ImageLoader {
     private final class Pending {
         let op: Operation
         var callbacks: [(LoadedImage?) -> Void] = []
-        /// Файл видалили, поки він декодувався, — результат у кеш не кладемо.
-        var discard = false
         init(op: Operation) { self.op = op }
     }
 
@@ -268,9 +269,11 @@ final class ImageLoader {
         fullCache.removeObject(forKey: url as NSURL)
         rawCache.removeObject(forKey: url as NSURL)
         rawFullCache.removeObject(forKey: url as NSURL)
-        if let p = pending[url] {
-            if p.op.isExecuting { p.discard = true } else { p.op.cancel() }
-            pending[url] = nil
+        pending.removeValue(forKey: url)?.op.cancel()
+        rawPending.removeValue(forKey: url)?.op.cancel()
+        for (slot, request) in fullPendings where request.url == url {
+            request.op.cancel()
+            fullPendings[slot] = nil
         }
     }
 
@@ -301,18 +304,22 @@ final class ImageLoader {
 
         // Швидке прев'ю декодується паралельно з чітким, щоб не затримувати його
         if let onQuick {
-            DispatchQueue.global(qos: .userInteractive).async {
-                if let quick = ImageLoader.decodeQuick(url: url, maxPixel: maxPixel) {
-                    DispatchQueue.main.async { onQuick(quick) }
+            quickQueue.addOperation { [weak self, weak entry] in
+                guard entry != nil, let quick = ImageLoader.decodeQuick(url: url, maxPixel: maxPixel) else { return }
+                DispatchQueue.main.async {
+                    guard let entry, self?.pending[url] === entry else { return }
+                    onQuick(quick)
                 }
             }
         }
-        op.addExecutionBlock { [weak self] in
-            let result = ImageLoader.decodePreview(url: url, maxPixel: maxPixel, wholeFile: wholeFile)
+        op.addExecutionBlock { [weak self, weak entry] in
+            let data = wholeFile && !Self.isRaw(url) && !Self.hasNetworkBytes(url) ? try? Data(contentsOf: url) : nil
+            let result = ImageLoader.decodePreview(url: url, maxPixel: maxPixel, data: data)
             DispatchQueue.main.async {
-                guard let self else { return }
-                if let result, !entry.discard { self.cache.setObject(result, forKey: url as NSURL, cost: result.cost) }
-                if self.pending[url] === entry { self.pending[url] = nil }
+                guard let self, let entry, self.pending[url] === entry else { return }
+                self.pending[url] = nil
+                if let data { Self.networkBytes.setObject(data as NSData, forKey: url as NSURL, cost: data.count) }
+                if let result { self.cache.setObject(result, forKey: url as NSURL, cost: result.cost) }
                 entry.callbacks.forEach { $0(result) }
             }
         }
@@ -323,7 +330,7 @@ final class ImageLoader {
 
     /// Скасовує ще не розпочаті завантаження, які вже не потрібні (користувач швидко гортає).
     func cancelPending(keeping keep: Set<URL>) {
-        for (url, entry) in pending where !keep.contains(url) && !entry.op.isExecuting {
+        for (url, entry) in pending where !keep.contains(url) && !entry.op.isExecuting && !entry.op.isFinished {
             entry.op.cancel()
             pending[url] = nil
         }
@@ -377,15 +384,15 @@ final class ImageLoader {
         let op = BlockOperation()
         let entry = Pending(op: op)
         if let completion { entry.callbacks.append(completion) }
-        op.addExecutionBlock { [weak self] in
+        op.addExecutionBlock { [weak self, weak entry] in
             let result = ImageLoader.developRAW(url: url, maxPixel: maxPixel)
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, let entry, self.rawPending[url] === entry else { return }
+                self.rawPending[url] = nil
                 if let (image, full) = result {
                     self.rawCache.setObject(image, forKey: url as NSURL, cost: image.cost)
                     self.rawFullCache.setObject(full, forKey: url as NSURL, cost: full.bytesPerRow * full.height)
                 }
-                if self.rawPending[url] === entry { self.rawPending[url] = nil }
                 entry.callbacks.forEach { $0(result?.0) }
             }
         }
@@ -395,7 +402,7 @@ final class ImageLoader {
     }
 
     func cancelDeveloped(keeping keep: Set<URL>) {
-        for (url, entry) in rawPending where !keep.contains(url) && !entry.op.isExecuting {
+        for (url, entry) in rawPending where !keep.contains(url) && !entry.op.isExecuting && !entry.op.isFinished {
             entry.op.cancel()
             rawPending[url] = nil
         }
@@ -443,6 +450,12 @@ final class ImageLoader {
     /// Оригінал для зуму. completion = nil — просто завантажити наперед.
     /// Повторний запит того ж файлу, поки він ще вантажиться, не запускає декодування вдруге.
     func loadFull(_ url: URL, slot: Int = 0, completion: ((CGImage?) -> Void)?) {
+        // Прев’ю вже має повну роздільність — другий декодер і копія не потрібні.
+        if let hit = cached(url),
+           hit.info.pixelSize == CGSize(width: hit.preview.width, height: hit.preview.height) {
+            completion?(hit.preview)
+            return
+        }
         if let hit = fullCache.object(forKey: url as NSURL) {
             completion?(hit)
             return
@@ -458,11 +471,10 @@ final class ImageLoader {
         op.addExecutionBlock { [weak self] in
             let image = ImageLoader.decodeFull(url: url)
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, let p = self.fullPendings[slot], p.token == token else { return }
                 if let image {
                     self.fullCache.setObject(image, forKey: url as NSURL, cost: image.bytesPerRow * image.height)
                 }
-                guard let p = self.fullPendings[slot], p.token == token else { return }
                 self.fullPendings[slot] = nil
                 p.callbacks.forEach { $0(image) }
             }
@@ -473,22 +485,79 @@ final class ImageLoader {
 
     // MARK: - Декодування
 
-    static func decodePreview(url: URL, maxPixel: Int, wholeFile: Bool = false) -> LoadedImage? {
+    // У CR3 з одним JPEG у першій доріжці читаємо лише таблицю й сам JPEG.
+    // Якщо структура інша, декодування залишається за ImageIO для RAW.
+    static func cr3Preview(_ url: URL, props: [CFString: Any], maxPixel: Int) -> CGImage? {
+        guard url.pathExtension.lowercased() == "cr3", maxPixel > 0,
+              let width = props[kCGImagePropertyPixelWidth] as? Int,
+              let height = props[kCGImagePropertyPixelHeight] as? Int,
+              let file = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? file.close() }
+        guard let header = try? file.read(upToCount: 128 * 1024),
+              header.dropFirst(4).starts(with: "ftypcrx ".utf8) else { return nil }
+
+        func number(_ offset: Int) -> Int {
+            header[offset..<(offset + 4)].reduce(0) { ($0 << 8) | Int($1) }
+        }
+        func box(_ type: String, in range: Range<Int>) -> Range<Int>? {
+            var i = range.lowerBound
+            while i + 8 <= range.upperBound {
+                let size = number(i)
+                guard size >= 8, i + size <= range.upperBound else { return nil }
+                if header[(i + 4)..<(i + 8)].elementsEqual(type.utf8) { return (i + 8)..<(i + size) }
+                i += size
+            }
+            return nil
+        }
+        var table = header.indices
+        for type in ["moov", "trak", "mdia", "minf", "stbl"] {
+            guard let child = box(type, in: table) else { return nil }
+            table = child
+        }
+        guard let sizes = box("stsz", in: table), sizes.count == 16,
+              number(sizes.lowerBound + 4) == 0, number(sizes.lowerBound + 8) == 1,
+              let offsets = box("co64", in: table), offsets.count == 16,
+              number(offsets.lowerBound + 4) == 1, number(offsets.lowerBound + 8) == 0 else { return nil }
+        let length = number(sizes.lowerBound + 12)
+        let offset = number(offsets.lowerBound + 12)
+        guard (6...32 * 1024 * 1024).contains(length), offset >= table.upperBound,
+              (try? file.seek(toOffset: UInt64(offset))) != nil,
+              var jpeg = try? file.read(upToCount: length), jpeg.count == length,
+              jpeg.starts(with: [0xff, 0xd8, 0xff, 0xdb]), jpeg.suffix(2).elementsEqual([0xff, 0xd9]) else { return nil }
+
+        // JPEG камери без EXIF. Додаємо лише орієнтацію в пам’яті для повороту через ImageIO.
+        let orientation = props[kCGImagePropertyOrientation] as? Int ?? 1
+        guard (1...8).contains(orientation) else { return nil }
+        if orientation != 1 {
+            let exif: [UInt8] = [0xff, 0xe1, 0, 34, 69, 120, 105, 102, 0, 0, 77, 77, 0, 42, 0, 0, 0, 8,
+                                 0, 1, 1, 18, 0, 3, 0, 0, 0, 1, 0, UInt8(orientation), 0, 0, 0, 0, 0, 0]
+            jpeg.insert(contentsOf: exif, at: 2)
+        }
+        guard let source = CGImageSourceCreateWithData(jpeg as CFData, nil),
+              let p = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              p[kCGImagePropertyPixelWidth] as? Int == width, p[kCGImagePropertyPixelHeight] as? Int == height
+        else { return nil }
+        let target = previewTarget(fullSide: max(width, height), maxPixel: maxPixel)
+        guard let image = makeThumbnail(source, maxPixel: target, fromImageAlways: true),
+              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else { return nil }
+        return image
+    }
+
+    static func decodePreview(url: URL, maxPixel: Int, data: Data? = nil) -> LoadedImage? {
         let start = CFAbsoluteTimeGetCurrent()
-        // RAW цілком не читаємо: для показу потрібне лише вбудоване прев'ю, а файл великий
-        guard let source = source(for: url, wholeFile: wholeFile && !isRaw(url)),
+        guard let source = source(for: url, data: data),
               CGImageSourceGetCount(source) > 0 else { return nil }
 
         let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] ?? [:]
         let info = ImageInfo.make(url: url, source: source, props: props)
         let fullSide = Int(max(info.pixelSize.width, info.pixelSize.height))
         let isRaw = isRaw(url)
-        // Для RAW розмір «рівно вдвічі» не прискорює (вбудоване прев'ю), тож лишаємо розмір екрана
+        // Для стандартного RAW-декодера лишаємо розмір екрана.
         let target = isRaw ? (fullSide > 0 ? min(maxPixel, fullSide) : maxPixel)
                            : previewTarget(fullSide: fullSide, maxPixel: maxPixel)
 
-        var preview: CGImage?
-        if isRaw {
+        var preview = isRaw ? cr3Preview(url, props: props, maxPixel: maxPixel) : nil
+        if isRaw && preview == nil {
             // RAW за замовчуванням показуємо з вбудованого JPEG камери, навіть якщо він невеликий (Sony ARW — 1616 px).
             // Справжня проявка — лише за клавішею A.
             preview = makeThumbnail(source, maxPixel: target, fromImageAlways: false)

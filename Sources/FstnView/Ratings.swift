@@ -104,12 +104,18 @@ enum Ratings {
 
     private static func writeSidecar(_ mark: PhotoMark, to url: URL) throws {
         var text: String
-        if let data = try? Data(contentsOf: url) {
+        do {
+            let data = try Data(contentsOf: url)
             // Наявний файл (напр. від Lightroom з налаштуваннями проявки) — міняємо лише
             // xmp:Rating і xmp:Label, решту лишаємо як є.
             guard let existing = String(data: data, encoding: .utf8) else { throw Failure.unreadable(url) }
             text = existing
-        } else {
+        } catch {
+            // Навіть обірване символічне посилання не можна замінювати новим XMP.
+            let failure = error as NSError
+            var info = stat()
+            guard failure.domain == NSCocoaErrorDomain, failure.code == NSFileReadNoSuchFileError,
+                  lstat(url.path, &info) == -1, errno == ENOENT else { throw Failure.unreadable(url) }
             text = """
             <x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="fstn view">
              <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
@@ -161,9 +167,15 @@ enum Ratings {
     /// Міняє лише блок XMP усередині JPEG, решта файлу (EXIF з даними камери, MPF, саме зображення)
     /// лишається байт у байт. false — це не JPEG, тоді пишемо .xmp-супутник.
     private static func writeEmbedded(_ mark: PhotoMark, to url: URL) throws -> Bool {
-        guard let data = try? Data(contentsOf: url) else { throw Failure.unreadable(url) }
-        let bytes = [UInt8](data)
-        guard bytes.count > 4, bytes[0] == 0xFF, bytes[1] == 0xD8 else { return false }
+        var bytes: Data
+        do {
+            let file = try FileHandle(forReadingFrom: url)
+            defer { try? file.close() }
+            guard try file.read(upToCount: 2) == Data([0xFF, 0xD8]) else { return false }
+            try file.seek(toOffset: 0)
+            guard let data = try file.readToEnd(), data.count > 4 else { throw Failure.unreadable(url) }
+            bytes = data
+        } catch { throw Failure.unreadable(url) }
 
         // Сегменти до початку зображення (SOS)
         var i = 2
@@ -198,18 +210,13 @@ enum Ratings {
         let payload = xmpHeader + Array(packet.utf8)
         guard payload.count + 2 <= 0xFFFF else { throw Failure.unwritable(url) }
         let segment: [UInt8] = [0xFF, 0xE1, UInt8((payload.count + 2) >> 8), UInt8((payload.count + 2) & 0xFF)] + payload
-        var out = bytes
-        if let r = xmpRange {
-            out.replaceSubrange(r, with: segment)
-        } else {
-            out.insert(contentsOf: segment, at: insertAt)
-        }
+        bytes.replaceSubrange(xmpRange ?? (insertAt..<insertAt), with: segment)
 
         // Пишемо в тимчасовий файл поруч, перевіряємо і лише тоді підміняємо оригінал
         let temp = url.deletingLastPathComponent()
             .appendingPathComponent(".\(url.lastPathComponent).fstn-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: temp) }
-        do { try Data(out).write(to: temp) } catch { throw Failure.unwritable(url) }
+        do { try bytes.write(to: temp) } catch { throw Failure.unwritable(url) }
         guard let check = CGImageSourceCreateWithURL(temp as CFURL, nil),
               let original = CGImageSourceCreateWithURL(url as CFURL, nil),
               size(of: check) != nil, size(of: check) == size(of: original) else { throw Failure.unwritable(url) }
