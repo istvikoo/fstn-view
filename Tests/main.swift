@@ -123,7 +123,7 @@ func checkEmbeddedRating() throws {
 }
 try checkEmbeddedRating()
 
-func checkImageCache() {
+@MainActor func checkImageCache() {
     let loader = ImageLoader.shared
     let url = URL(fileURLWithPath: "Resources/AppIcon.png")
     loader.load(url, priority: .normal, wholeFile: true) { _ in
@@ -141,6 +141,7 @@ func checkImageCache() {
         RunLoop.main.run(until: Date().addingTimeInterval(0.01))
     }
     precondition(images.count == 2 && images[0] === images[1])
+    precondition(images[0].cachedHistogram == nil)
     precondition(loader.cached(url) === images[0] && ImageLoader.hasNetworkBytes(url))
     if loader.previewMaxPixel >= 1024 {
         var reused = false
@@ -150,7 +151,7 @@ func checkImageCache() {
     loader.forget(url)
     precondition(loader.cached(url) == nil && !ImageLoader.hasNetworkBytes(url))
 }
-checkImageCache()
+MainActor.assumeIsolated { checkImageCache() }
 
 // Необов’язкові аргументи — зразки CR3 з повнорозмірним JPEG у першій доріжці.
 func checkCR3(_ url: URL) throws {
