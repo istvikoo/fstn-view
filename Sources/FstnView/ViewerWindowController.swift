@@ -207,6 +207,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         if openedFolder != folder.standardizedFileURL { rotations = [:] }
         openedFolder = folder.standardizedFileURL
         isNetworkFolder = ImageLoader.isNetworkVolume(folder)
+        markReads.removeAll()
         marks = [:]                 // оцінки могли змінити в іншій програмі — читаємо заново
         // Дерево папок читає диск — оновлюємо його вже після того, як фото з'явилось
         DispatchQueue.main.async { [weak self] in self?.folderPanel.setCurrentFolder(folder) }
@@ -601,7 +602,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
                     // Фото завантажилось (навіть якщо вже перейшли далі): тепер є мініатюра,
                     // і оцінку з самого файлу можна прочитати
                     if let i = self.files.firstIndex(of: url) { self.strip.refresh(i) }
-                    for u in self.markTargets(url) { self.marks[u] = nil }
+                    for u in self.markTargets(url) {
+                        self.markReads[u] = nil
+                        self.marks[u] = nil
+                    }
                 }
                 if overNetwork, ThumbnailCache.shared.cached(url) == nil, let i = self.files.firstIndex(of: url) {
                     // У файлі не було вбудованої мініатюри — тепер, коли він прочитаний, робимо її з нього
@@ -870,12 +874,19 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
     /// Файли кадру, яким ставиться оцінка: фото і його RAW/JPEG-пара.
     private func markTargets(_ url: URL) -> [URL] { [url] + companions(of: url) }
 
+    private var markReads: [URL: UUID] = [:]
+
     private func loadMark(for url: URL) {
+        guard markReads[url] == nil else { return }
+        let request = UUID()
+        markReads[url] = request
         let source = markSource(url)
         Self.fileQueue.async { [weak self] in
             let mark = Ratings.read(source)
             DispatchQueue.main.async {
-                guard let self, self.marks[url] == nil else { return }
+                guard let self, self.markReads[url] == request else { return }
+                self.markReads[url] = nil
+                guard self.marks[url] == nil else { return }
                 self.marks[url] = mark
                 if self.files.indices.contains(self.index), self.files[self.index] == url || self.otherURL == url { self.updateOverlay() }
             }
@@ -1139,6 +1150,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         for u in removed {
             loader.forget(u)
             ThumbnailCache.shared.forget(u)
+            markReads[u] = nil
             marks[u] = nil
         }
         let currentURL = files.indices.contains(index) ? files[index] : nil
