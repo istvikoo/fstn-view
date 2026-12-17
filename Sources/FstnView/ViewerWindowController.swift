@@ -1756,6 +1756,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
 
     private func applyPanelState(animated: Bool) {
         let visible = isPinned || autoShown
+        if visible || !animated { state.panelActive = visible }
         canvasToEdge.isActive = !isPinned
         canvasToPanel.isActive = isPinned
         let offset: CGFloat = visible ? 0 : Self.panelSize
@@ -1772,6 +1773,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
             panelTrailing.animator().constant = offset
             panel.animator().alphaValue = alpha
             container.layoutSubtreeIfNeeded()
+        } completionHandler: { [weak self] in
+            guard let self, !self.isPinned, !self.autoShown else { return }
+            self.state.panelActive = false
         }
     }
 

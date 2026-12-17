@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 
 final class ViewerState: ObservableObject {
+    @Published var panelActive = false
     @Published var fileName = ""
     @Published var position = ""
     @Published var zoomText = ""
@@ -17,6 +18,10 @@ struct InfoPanelView: View {
     @ObservedObject var state: ViewerState
 
     var body: some View {
+        if state.panelActive { content }
+    }
+
+    private var content: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .firstTextBaseline) {
