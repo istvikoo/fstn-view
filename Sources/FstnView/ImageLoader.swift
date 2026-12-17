@@ -10,19 +10,18 @@ final class LoadedImage {
     /// Розмір оригіналу в пікселях (з урахуванням орієнтації).
     let displaySize: CGSize
     let info: ImageInfo
-    let histogram: Histogram?
+    @MainActor var cachedHistogram: Histogram?
     let decodeTime: Double
     /// RAW, у якого вбудований JPEG замалий (напр. Sony ARW — 1616 px), тому показано проявлений RAW.
     let isDevelopedRAW: Bool
 
-    init(url: URL, preview: CGImage, displaySize: CGSize, info: ImageInfo, histogram: Histogram?, decodeTime: Double,
+    init(url: URL, preview: CGImage, displaySize: CGSize, info: ImageInfo, decodeTime: Double,
          isDevelopedRAW: Bool = false) {
         self.isDevelopedRAW = isDevelopedRAW
         self.url = url
         self.preview = preview
         self.displaySize = displaySize
         self.info = info
-        self.histogram = histogram
         self.decodeTime = decodeTime
     }
 
@@ -31,7 +30,7 @@ final class LoadedImage {
     /// Те саме зображення під іншим кадром (проявлений RAW пари показується як її JPEG).
     func shown(as url: URL) -> LoadedImage {
         LoadedImage(url: url, preview: preview, displaySize: displaySize, info: info,
-                    histogram: histogram, decodeTime: decodeTime)
+                    decodeTime: decodeTime)
     }
 }
 
@@ -426,9 +425,8 @@ final class ImageLoader {
         let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] ?? [:]
         let info = ImageInfo.make(url: url, source: source, props: props)
         let preview = scaled(full, maxSide: maxPixel) ?? full
-        let histogram = Histogram.compute(from: preview)
         let image = LoadedImage(url: url, preview: preview, displaySize: CGSize(width: full.width, height: full.height),
-                                info: info, histogram: histogram, decodeTime: CFAbsoluteTimeGetCurrent() - start)
+                                info: info, decodeTime: CFAbsoluteTimeGetCurrent() - start)
         return (image, full)
     }
 
@@ -570,9 +568,8 @@ final class ImageLoader {
         guard let preview else { return nil }
 
         let size = displaySize(info: info, image: preview)
-        let histogram = Histogram.compute(from: preview)
         let elapsed = CFAbsoluteTimeGetCurrent() - start
-        return LoadedImage(url: url, preview: preview, displaySize: size, info: info, histogram: histogram, decodeTime: elapsed,
+        return LoadedImage(url: url, preview: preview, displaySize: size, info: info, decodeTime: elapsed,
                            isDevelopedRAW: developedFromRaw)
     }
 
@@ -628,7 +625,7 @@ final class ImageLoader {
         let fullSide = Int(max(info.pixelSize.width, info.pixelSize.height))
         guard fullSide > 0, let embedded = makeThumbnail(source, maxPixel: fullSide, fromImageAlways: false) else { return nil }
         return LoadedImage(url: url, preview: embedded, displaySize: displaySize(info: info, image: embedded), info: info,
-                           histogram: Histogram.compute(from: embedded), decodeTime: CFAbsoluteTimeGetCurrent() - start)
+                           decodeTime: CFAbsoluteTimeGetCurrent() - start)
     }
 
     static func decodeFull(url: URL) -> CGImage? {

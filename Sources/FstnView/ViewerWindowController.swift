@@ -47,7 +47,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
     private static let groupPairsKey = "groupRawJpegPairs"
     private var index = 0
     private var direction = 1
-    private var current: LoadedImage?
+    private var current: LoadedImage? {
+        didSet { updateHistogram() }
+    }
+    private var histogramWork: DispatchWorkItem?
     private var fullRequestedFor: URL?
     private var showingFull = false
     /// Фото, для якого зараз на екрані швидке прев'ю (чекаємо чітке).
@@ -647,7 +650,6 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         canvas.setImage(quick.image, size: quick.displaySize, resetView: true, keeping: pendingView)
         state.fileName = quick.url.lastPathComponent
         state.info = infoWithPair(quick.info, for: quick.url)
-        state.histogram = nil
         updateOverlay()
     }
 
@@ -681,7 +683,6 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         state.fileName = image.info.url.lastPathComponent
         state.info = infoWithPair(image.info, for: image.url)
         updateCompareLayout()
-        state.histogram = image.histogram
         let ms = Int((image.decodeTime * 1000).rounded())
         hintMaker = nil
         let (pw, ph) = (image.preview.width, image.preview.height)
@@ -699,9 +700,30 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         if isNetworkFolder { preloadNeighbors() }
     }
 
+    private func updateHistogram() {
+        histogramWork?.cancel()
+        histogramWork = nil
+        guard isPinned || autoShown, let image = current else {
+            if state.histogram != nil { state.histogram = nil }
+            return
+        }
+        state.histogram = image.cachedHistogram
+        guard image.cachedHistogram == nil else { return }
+        let work = DispatchWorkItem { [weak self, weak image] in
+            guard let image else { return }
+            let histogram = Histogram.compute(from: image.preview)
+            DispatchQueue.main.async {
+                image.cachedHistogram = histogram
+                guard let self, self.current === image, self.isPinned || self.autoShown else { return }
+                self.state.histogram = histogram
+            }
+        }
+        histogramWork = work
+        DispatchQueue.global(qos: .userInitiated).async(execute: work)
+    }
+
     private func clearInfo() {
         state.info = nil
-        state.histogram = nil
         setDecodeText(nil)
     }
 
@@ -1757,6 +1779,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
     private func applyPanelState(animated: Bool) {
         let visible = isPinned || autoShown
         if visible || !animated { state.panelActive = visible }
+        updateHistogram()
         canvasToEdge.isActive = !isPinned
         canvasToPanel.isActive = isPinned
         let offset: CGFloat = visible ? 0 : Self.panelSize
@@ -1849,6 +1872,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        histogramWork?.cancel()
         listingToken = UUID()
     }
 }

@@ -47,7 +47,7 @@ if args.count >= 3, args[1] == "--info" {
         print("\n[\(section.title)]")
         for row in section.rows { print("  \(row.label): \(row.value)") }
     }
-    print("\nГістограма: \(image.histogram != nil ? "є" : "немає")")
+    print("\nГістограма: \(Histogram.compute(from: image.preview) != nil ? "є" : "немає")")
     exit(0)
 }
 
