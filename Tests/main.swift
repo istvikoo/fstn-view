@@ -155,7 +155,9 @@ try checkEmbeddedRating()
         loader.loadFull(url) { reused = $0 === images[0].preview }
         precondition(reused)
     }
-    loader.forget(url)
+    loader.trimCaches(critical: false)
+    precondition(loader.cached(url) === images[0] && !ImageLoader.hasNetworkBytes(url))
+    loader.trimCaches(critical: true)
     precondition(loader.cached(url) == nil && !ImageLoader.hasNetworkBytes(url))
 }
 MainActor.assumeIsolated { checkImageCache() }
@@ -272,3 +274,29 @@ func checkRatingRollback() throws {
     }
 }
 try checkRatingRollback()
+
+// Повний RAW має завантажуватись повторно, навіть коли прев’ю залишилось у кеші.
+func checkDevelopedZoom(_ url: URL) {
+    let loader = ImageLoader.shared
+    func loadFullTwice() {
+        var results: [CGImage] = []
+        for _ in 0..<2 {
+            loader.loadDevelopedFull(url) { if let image = $0 { results.append(image) } }
+        }
+        let deadline = Date().addingTimeInterval(15)
+        while results.count < 2 && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        precondition(results.count == 2 && results[0] === results[1])
+        precondition(loader.developedFull(url) === results[0])
+    }
+    loadFullTwice()
+    loader.trimCaches(critical: false)
+    precondition(loader.cachedDeveloped(url) != nil && loader.developedFull(url) == nil)
+    loadFullTwice()
+    loader.trimCaches(critical: true)
+    precondition(loader.cachedDeveloped(url) == nil && loader.developedFull(url) == nil)
+}
+if let path = CommandLine.arguments.dropFirst().first {
+    checkDevelopedZoom(URL(fileURLWithPath: path))
+}

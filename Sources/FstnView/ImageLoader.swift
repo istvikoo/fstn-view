@@ -47,6 +47,27 @@ struct QuickPreview {
 final class ImageLoader {
     static let shared = ImageLoader()
 
+    private let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+
+    private init() {
+        pressure.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.trimCaches(critical: self.pressure.data.contains(.critical))
+        }
+        pressure.activate()
+    }
+
+    func trimCaches(critical: Bool) {
+        fullCache.removeAllObjects()
+        rawFullCache.removeAllObjects()
+        Self.networkBytes.removeAllObjects()
+        if critical {
+            cache.removeAllObjects()
+            rawCache.removeAllObjects()
+            ThumbnailCache.shared.removeAll()
+        }
+    }
+
     /// Розширення, які вміє читати ImageIO на цій системі (JPEG, PNG, HEIC, WebP, AVIF, RAW тощо).
     static let supportedExtensions: Set<String> = {
         let ids = (CGImageSourceCopyTypeIdentifiers() as? [String]) ?? []
@@ -242,13 +263,13 @@ final class ImageLoader {
         return c
     }()
 
-    private final class Pending {
+    private final class Pending<Value> {
         let op: Operation
-        var callbacks: [(LoadedImage?) -> Void] = []
+        var callbacks: [(Value?) -> Void] = []
         init(op: Operation) { self.op = op }
     }
 
-    private var pending: [URL: Pending] = [:]
+    private var pending: [URL: Pending<LoadedImage>] = [:]
     private struct FullPending {
         let url: URL
         let token: UUID
@@ -298,7 +319,7 @@ final class ImageLoader {
 
         let maxPixel = previewMaxPixel
         let op = BlockOperation()
-        let entry = Pending(op: op)
+        let entry = Pending<LoadedImage>(op: op)
         if let completion { entry.callbacks.append(completion) }
 
         // Швидке прев'ю декодується паралельно з чітким, щоб не затримувати його
@@ -358,7 +379,7 @@ final class ImageLoader {
         return q
     }()
 
-    private var rawPending: [URL: Pending] = [:]
+    private var rawPending: [URL: Pending<(LoadedImage, CGImage)>] = [:]
 
     func cachedDeveloped(_ url: URL) -> LoadedImage? {
         rawCache.object(forKey: url as NSURL)
@@ -370,19 +391,33 @@ final class ImageLoader {
     }
 
     func loadDeveloped(_ url: URL, priority: Operation.QueuePriority, completion: ((LoadedImage?) -> Void)?) {
-        if let hit = rawCache.object(forKey: url as NSURL) {
+        if let hit = cachedDeveloped(url) {
             completion?(hit)
             return
         }
+        develop(url, priority: priority) { completion?($0?.0) }
+    }
+
+    // Прев’ю може залишитись у кеші після витіснення повнорозмірного RAW.
+    func loadDevelopedFull(_ url: URL, completion: @escaping (CGImage?) -> Void) {
+        if let full = developedFull(url) {
+            completion(full)
+            return
+        }
+        develop(url, priority: .veryHigh) { completion($0?.1) }
+    }
+
+    private func develop(_ url: URL, priority: Operation.QueuePriority,
+                         completion: @escaping ((LoadedImage, CGImage)?) -> Void) {
         if let p = rawPending[url] {
-            if let completion { p.callbacks.append(completion) }
+            p.callbacks.append(completion)
             if priority.rawValue > p.op.queuePriority.rawValue { p.op.queuePriority = priority }
             return
         }
         let maxPixel = previewMaxPixel
         let op = BlockOperation()
-        let entry = Pending(op: op)
-        if let completion { entry.callbacks.append(completion) }
+        let entry = Pending<(LoadedImage, CGImage)>(op: op)
+        entry.callbacks.append(completion)
         op.addExecutionBlock { [weak self, weak entry] in
             let result = ImageLoader.developRAW(url: url, maxPixel: maxPixel)
             DispatchQueue.main.async {
@@ -392,7 +427,7 @@ final class ImageLoader {
                     self.rawCache.setObject(image, forKey: url as NSURL, cost: image.cost)
                     self.rawFullCache.setObject(full, forKey: url as NSURL, cost: full.bytesPerRow * full.height)
                 }
-                entry.callbacks.forEach { $0(result?.0) }
+                entry.callbacks.forEach { $0(result) }
             }
         }
         op.queuePriority = priority

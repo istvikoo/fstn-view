@@ -851,16 +851,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         let have = CGFloat(max(cur.preview.width, cur.preview.height))
         if needed > have * 1.02 {
             guard !showingFull, embeddedShownFor != cur.url else { return }
-            if rawShownFor == cur.url, let full = loader.developedFull(pairedRaw[cur.url] ?? cur.url) {
-                canvas.replaceImage(full)
-                showingFull = true
-                return
-            }
             guard fullRequestedFor != cur.url else { return }
-            fullRequestedFor = cur.url
             let url = cur.url
-            loader.loadFull(url) { [weak self] image in
-                guard let self, self.current?.url == url, self.fullRequestedFor == url, self.rawShownFor != url else { return }
+            fullRequestedFor = url
+            let developed = rawShownFor == url
+            let completion: (CGImage?) -> Void = { [weak self] image in
+                guard let self, self.current?.url == url, self.fullRequestedFor == url,
+                      (self.rawShownFor == url) == developed else { return }
                 self.fullRequestedFor = nil
                 guard let image else {
                     self.setDecodeText { L("Не вдалося завантажити оригінал") }
@@ -870,7 +867,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
                 self.showingFull = true
                 let (fw, fh) = (image.width, image.height)
                 self.setDecodeText { L("Оригінал %d×%d", fw, fh) }
-                self.prefetchNextFull()
+                if !developed { self.prefetchNextFull() }
+            }
+            if developed {
+                loader.loadDevelopedFull(pairedRaw[url] ?? url, completion: completion)
+            } else {
+                loader.loadFull(url, completion: completion)
             }
         } else {
             // Повернулися до малого масштабу — назад на прев'ю (воно чіткіше при зменшенні)

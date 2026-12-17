@@ -21,6 +21,8 @@ final class ThumbnailCache {
 
     func cached(_ url: URL) -> CGImage? { cache.object(forKey: url as NSURL) }
 
+    func removeAll() { cache.removeAllObjects() }
+
     func forget(_ url: URL) { cache.removeObject(forKey: url as NSURL) }
 
     /// Повертає операцію, яку можна скасувати, якщо мініатюра вже не на екрані.
