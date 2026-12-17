@@ -61,11 +61,27 @@ enum Sorter {
         return here.appendingPathComponent(L("Відсортовано"), isDirectory: true)
     }
 
+    // Резервуємо спільне ім’я для всіх розширень, щоб не утворити чужу пару або прив’язку XMP.
+    final class DestinationNames {
+        private var occupied = Set<String>()
+        private var indexedFolder: URL?
+        func reserve(_ base: String, in folder: URL) throws -> Int {
+            if indexedFolder != folder {
+                let names = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+                occupied = Set(names.map { ($0 as NSString).deletingPathExtension.lowercased() })
+                indexedFolder = folder
+            }
+            var n = 1
+            while !occupied.insert(n == 1 ? base : "\(base) (\(n))").inserted { n += 1 }
+            return n
+        }
+    }
+
     /// Переносить групу файлів одного кадру (фото, його пара, .xmp) в `folder`.
     /// Наявні файли не перезаписує: група отримує спільний номер «IMG_0001 (2).JPG», «IMG_0001 (2).CR3».
     /// Якщо щось не вдалося — уже перенесене повертається назад, і помилка йде далі.
     /// Повертає пари (звідки, куди).
-    static func transfer(_ group: [URL], to folder: URL, mode: Mode) throws -> [Transfer] {
+    static func transfer(_ group: [URL], to folder: URL, mode: Mode, names: DestinationNames = DestinationNames()) throws -> [Transfer] {
         let fm = FileManager.default
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
 
@@ -74,8 +90,8 @@ enum Sorter {
             let name = n == 1 ? base : "\(base) (\(n))"
             return folder.appendingPathComponent(name).appendingPathExtension(url.pathExtension)
         }
-        var n = 1
-        while group.contains(where: { fm.fileExists(atPath: target($0, n).path) }) { n += 1 }
+        guard let first = group.first else { return [] }
+        let n = try names.reserve(first.deletingPathExtension().lastPathComponent.lowercased(), in: folder)
 
         var done: [Transfer] = []
         do {

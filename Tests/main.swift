@@ -1,7 +1,13 @@
-import Foundation
+import AppKit
 import ImageIO
 
 // swiftc $(find Sources/FstnView -name '*.swift' ! -name main.swift) Tests/main.swift -o /tmp/fstn-tests && /tmp/fstn-tests
+let suppress = ViewerWindowController.shouldSuppressDelete
+precondition(suppress(.alertFirstButtonReturn, true))
+precondition(!suppress(.alertFirstButtonReturn, false))
+precondition(!suppress(.alertSecondButtonReturn, true))
+precondition(!suppress(.cancel, true))
+
 let raw = URL(fileURLWithPath: "/IMG.DNG")
 let jpg = URL(fileURLWithPath: "/IMG.JPG")
 let jpeg = URL(fileURLWithPath: "/IMG.JpEg")
@@ -40,6 +46,7 @@ func checkUnreadableSidecar() throws {
     try fm.createDirectory(at: dir, withIntermediateDirectories: true)
     defer { try? fm.removeItem(at: dir) }
     let photo = dir.appendingPathComponent("IMG.DNG")
+    try Data().write(to: photo)
     let side = Ratings.sidecar(for: photo)
     func expectReadFailure() throws {
         do {
@@ -113,7 +120,7 @@ func checkEmbeddedRating() throws {
         precondition(Ratings.read(photo) == mark)
         precondition(!fm.fileExists(atPath: Ratings.sidecar(for: photo).path))
     }
-    let other = dir.appendingPathComponent("test.png")
+    let other = dir.appendingPathComponent("standalone.png")
     let original = try Data(contentsOf: URL(fileURLWithPath: "Resources/AppIcon.png"))
     try original.write(to: other)
     let mark = PhotoMark(rating: 3)
@@ -174,3 +181,94 @@ func checkCR3(_ url: URL) throws {
 for path in CommandLine.arguments.dropFirst() {
     try autoreleasepool { try checkCR3(URL(fileURLWithPath: path)) }
 }
+
+func checkSharedXMP() throws {
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: dir) }
+    let raw = dir.appendingPathComponent("IMG.DNG")
+    let png = dir.appendingPathComponent("IMG.PNG")
+    try Data().write(to: raw)
+    try fm.copyItem(at: URL(fileURLWithPath: "Resources/AppIcon.png"), to: png)
+    try Ratings.write(PhotoMark(rating: 5), to: [raw])
+    let side = Ratings.sidecar(for: raw)
+    let original = try Data(contentsOf: side)
+    let jpg = dir.appendingPathComponent("IMG.JPG")
+    let tiff = dir.appendingPathComponent("IMG.TIFF")
+    try fm.copyItem(at: URL(fileURLWithPath: "docs/screenshot.jpg"), to: jpg)
+    try Data().write(to: tiff)
+    func protected(_ photo: URL) throws {
+        precondition(Ratings.read(photo).rating != 5)
+        precondition(Ratings.Sidecars().includingSidecars([photo]) == [photo])
+        do {
+            try Ratings.write(PhotoMark(rating: 1), to: [photo])
+            preconditionFailure("Запис у спільний XMP")
+        } catch Ratings.Failure.ambiguous(let url) { precondition(url == side) }
+        let bytes = try Data(contentsOf: side)
+        precondition(bytes == original)
+    }
+    try protected(png)
+    try protected(tiff)
+    let folder = dir.appendingPathComponent("Sorted")
+    let moved = try Sorter.transfer(Ratings.Sidecars().includingSidecars([png]), to: folder, mode: .move)
+    for frame in [[jpg, raw], [raw, jpg]] {
+        let group = Ratings.Sidecars().includingSidecars(frame)
+        precondition(group == frame + [side])
+        let transfers = try Sorter.transfer(group, to: folder, mode: .move)
+        precondition(transfers.allSatisfy { $0.movedTo.deletingPathExtension().lastPathComponent == "IMG (2)" })
+        precondition(Sorter.rollback(transfers, mode: .move).failures.isEmpty)
+    }
+    precondition(Sorter.rollback(moved, mode: .move).failures.isEmpty)
+    let extra = dir.appendingPathComponent("IMG.JPEG")
+    try Data().write(to: extra)
+    precondition(Ratings.Sidecars().includingSidecars([jpg]) == [jpg])
+    let second = dir.appendingPathComponent("IMG.CR3")
+    try Data().write(to: second)
+    try protected(raw)
+    for file in [raw, second, extra, jpg] { try fm.removeItem(at: file) }
+    try protected(png)
+    try fm.removeItem(at: png)
+    precondition(Ratings.read(tiff).rating == 5)
+    precondition(Ratings.Sidecars().includingSidecars([tiff]) == [tiff, side])
+}
+try checkSharedXMP()
+
+func checkRatingRollback() throws {
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: dir) }
+    let raw = dir.appendingPathComponent("pair.DNG")
+    let jpg = dir.appendingPathComponent("pair.JPG")
+    let side = Ratings.sidecar(for: raw)
+    try Data().write(to: raw)
+    let broken = Data([0xff, 0xd8, 0xff])
+    let previous = PhotoMark(rating: 2, label: .green)
+    for targets in [[raw, jpg], [jpg, raw]] {
+        try broken.write(to: jpg)
+        func expectFailure(_ mark: PhotoMark) throws {
+            do {
+                try Ratings.write(mark, to: targets)
+                preconditionFailure("Запис у пошкоджений JPEG")
+            } catch Ratings.Failure.unreadable(let url) { precondition(url == jpg) }
+            let bytes = try Data(contentsOf: jpg)
+            precondition(bytes == broken)
+        }
+        try expectFailure(previous)
+        precondition(!fm.fileExists(atPath: side.path))
+        try Ratings.write(previous, to: [raw])
+        let original = try Data(contentsOf: side)
+        for mark in [PhotoMark(rating: 5), PhotoMark()] {
+            try expectFailure(mark)
+            let restored = try Data(contentsOf: side)
+            precondition(restored == original && Ratings.read(raw) == previous)
+        }
+        try Data(contentsOf: URL(fileURLWithPath: "docs/screenshot.jpg")).write(to: jpg)
+        let updated = PhotoMark(rating: 4, label: .blue)
+        try Ratings.write(updated, to: targets)
+        precondition(Ratings.read(raw) == updated && Ratings.read(jpg) == updated)
+        try fm.removeItem(at: side)
+    }
+}
+try checkRatingRollback()

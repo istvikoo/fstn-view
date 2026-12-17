@@ -1012,6 +1012,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
 
     // MARK: - Видалення
 
+    static func shouldSuppressDelete(_ response: NSApplication.ModalResponse, checked: Bool) -> Bool {
+        checked && response == .alertFirstButtonReturn
+    }
+
     private static let skipDeleteConfirmKey = "skipDeleteConfirmation"
     /// Відкрито діалог-аркуш (видалення, «Перемістити позначені…») — другий не відкриваємо.
     private var isShowingSheet = false
@@ -1037,7 +1041,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         let handle: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             guard let self else { return }
             self.isShowingSheet = false
-            if alert.suppressionButton?.state == .on {
+            if Self.shouldSuppressDelete(response, checked: alert.suppressionButton?.state == .on) {
                 UserDefaults.standard.set(true, forKey: Self.skipDeleteConfirmKey)
             }
             if response == .alertFirstButtonReturn { self.moveToTrash(url) }
@@ -1075,11 +1079,6 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
     /// вже у фоні (на мережевому диску це звернення до сервера).
     private func framePhotos(_ url: URL) -> [URL] { [url] + companions(of: url) }
 
-    nonisolated private static func withSidecars(_ photos: [URL]) -> [URL] {
-        let sidecars = Set(photos.map(Ratings.sidecar(for:))).filter { FileManager.default.fileExists(atPath: $0.path) }
-        return photos + sidecars.sorted { $0.path < $1.path }
-    }
-
     /// Переміщує кадр (фото, пару RAW+JPEG і .xmp) в Кошик і показує наступне.
     private func moveToTrash(_ url: URL) {
         // Кадр уже видаляється або переноситься — друге натискання не має слати його в Кошик ще раз
@@ -1087,7 +1086,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         guard transferring.isDisjoint(with: photos) else { return }
         transferring.formUnion(photos)
         Self.fileQueue.async { [weak self] in
-          let group = Self.withSidecars(photos)
+          let group = Ratings.Sidecars().includingSidecars(photos)
           // recycle повертається до завершення операції. Призупиняємо тільки файлову чергу.
           Self.fileQueue.suspend()
           NSWorkspace.shared.recycle(group) { [weak self] trashed, error in
@@ -1277,7 +1276,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         Self.fileQueue.async { [weak self] in
             // Папку призначення і .xmp шукаємо тут, у фоні: на мережевому диску це звернення до сервера
             let folder = Sorter.destination(for: url)
-            let result = Result { try Sorter.transfer(Self.withSidecars(photos), to: folder, mode: mode) }
+            let result = Result { try Sorter.transfer(Ratings.Sidecars().includingSidecars(photos), to: folder, mode: mode) }
             DispatchQueue.main.async {
                 slow.cancel()
                 guard let self else { return }
@@ -1311,7 +1310,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         let sources = missing.map(markSource)
         if !missing.isEmpty { flash(L("Читання оцінок…")) }
         Self.fileQueue.async { [weak self] in
-            let found = sources.map(Ratings.read)
+            let sidecars = Ratings.Sidecars()
+            let found = sources.map { Ratings.read($0, sidecars: sidecars) }
             let folder = Sorter.destination(for: first)
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -1363,7 +1363,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
             let selection = rule.indexOfSelectedItem
             count.stringValue = L("Підходить: %d фото (…)", chosen.count)
             DispatchQueue.global(qos: .userInitiated).async {
-                let fileCount = chosen.reduce(0) { $0 + Self.withSidecars($1).count }
+                let sidecars = Ratings.Sidecars()
+                let fileCount = chosen.reduce(0) { $0 + sidecars.includingSidecars($1).count }
                 DispatchQueue.main.async {
                     guard rule.indexOfSelectedItem == selection else { return }
                     count.stringValue = L("Підходить: %d фото (%d файлів)", chosen.count, fileCount)
@@ -1414,9 +1415,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
             var done: [Sorter.Transfer] = []
             var failure: (URL, Error)?
             var frameCount = 0
+            let sidecars = Ratings.Sidecars()
+            let names = Sorter.DestinationNames()
             for photos in groups {
                 do {
-                    done += try Sorter.transfer(Self.withSidecars(photos), to: folder, mode: mode)
+                    done += try Sorter.transfer(sidecars.includingSidecars(photos), to: folder, mode: mode, names: names)
                     frameCount += 1
                 } catch {
                     if mode == .move, let rollback = error as? Sorter.RollbackFailure {

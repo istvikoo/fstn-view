@@ -120,6 +120,8 @@ private let english: [String: String] = [
     "Оцінка і мітка": "Rating and Label",
     "Не вдалося зберегти оцінку": "Could not save the rating",
     "Не вдалося прочитати «%@»": "Could not read “%@”",
+    "Неможливо однозначно визначити власника «%@»": "Cannot determine which photo owns “%@”",
+    "Не вдалося відновити XMP": "Could not restore XMP",
     "Не вдалося записати «%@»": "Could not write “%@”",
     "Вписати у вікно (0)": "Fit to Window (0)",
     "Реальний розмір 100% (Z)": "Actual Size 100% (Z)",

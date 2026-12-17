@@ -35,13 +35,16 @@ struct PhotoMark: Equatable {
 
 /// Читання і запис оцінок у XMP, щоб їх бачили Lightroom, Bridge і Capture One:
 /// - RAW — у файл-супутник `IMG_0001.xmp` поруч (наявний файл Lightroom лише доповнюється);
-/// - JPEG, PNG, TIFF, HEIC — у сам файл, без перекодування зображення
-///   (Lightroom для таких файлів .xmp-супутник не читає).
+/// - JPEG — у сам файл без перекодування, інші формати — у власний XMP
 enum Ratings {
     enum Failure: LocalizedError {
-        case unreadable(URL), unwritable(URL)
+        case unreadable(URL), unwritable(URL), ambiguous(URL)
+        case rollback(Error, Error)
         var errorDescription: String? {
             switch self {
+            case .rollback(let cause, let error):
+                return cause.localizedDescription + "\n" + L("Не вдалося відновити XMP") + "\n" + error.localizedDescription
+            case .ambiguous(let u): return L("Неможливо однозначно визначити власника «%@»", u.lastPathComponent)
             case .unreadable(let u): return L("Не вдалося прочитати «%@»", u.lastPathComponent)
             case .unwritable(let u): return L("Не вдалося записати «%@»", u.lastPathComponent)
             }
@@ -52,13 +55,45 @@ enum Ratings {
         url.deletingPathExtension().appendingPathExtension("xmp")
     }
 
+    // Один знімок папки на пакет. Список у вікні під час відкриття ще може бути неповним.
+    final class Sidecars {
+        private var folders: [URL: [String: [String]]] = [:]
+
+        func owned(by photo: URL) -> URL? {
+            let folder = photo.deletingLastPathComponent()
+            if folders[folder] == nil {
+                guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return nil }
+                folders[folder] = Dictionary(grouping: names) { ($0 as NSString).deletingPathExtension.lowercased() }
+            }
+            let key = photo.deletingPathExtension().lastPathComponent.lowercased()
+            let names = folders[folder]?[key] ?? []
+            let images = names.filter { ImageLoader.isSupported(fileName: $0) }
+            let raws = images.filter { ImageLoader.isRaw(folder.appendingPathComponent($0, isDirectory: false)) }
+            let owners = raws.isEmpty ? images : raws
+            guard owners == [photo.lastPathComponent] else { return nil }
+            let sides = names.filter { ($0 as NSString).pathExtension.lowercased() == "xmp" }
+            guard sides.count <= 1 else { return nil }
+            return sides.first.map { folder.appendingPathComponent($0, isDirectory: false) } ?? sidecar(for: photo)
+        }
+
+        func includingSidecars(_ photos: [URL]) -> [URL] {
+            let sides = Set(photos.compactMap(owned)).filter { FileManager.default.fileExists(atPath: $0.path) }
+            return photos + sides.sorted { $0.path < $1.path }
+        }
+    }
+
     // MARK: - Читання
 
-    /// Оцінка фото. Для RAW (і JPEG, у якого є RAW-пара) головний — .xmp-супутник,
-    /// інакше — те, що записано в самому файлі (зокрема оцінка, поставлена в камері).
-    static func read(_ url: URL) -> PhotoMark {
+    private static func hasSidecarCandidate(_ url: URL) -> Bool {
         let side = sidecar(for: url)
-        if let data = try? Data(contentsOf: side), let meta = CGImageMetadataCreateFromXMPData(data as CFData) {
+        if FileManager.default.fileExists(atPath: side.path) { return true }
+        return (try? url.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]))?.volumeSupportsCaseSensitiveNames != false
+    }
+
+    static func read(_ url: URL, sidecars: Sidecars = Sidecars()) -> PhotoMark {
+        if hasSidecarCandidate(url),
+           let side = sidecars.owned(by: url),
+           let data = try? Data(contentsOf: side), let meta = CGImageMetadataCreateFromXMPData(data as CFData) {
             return mark(from: meta)
         }
         // Фото ще в хмарі — не завантажуємо його заради оцінки (лише .xmp поруч, якщо є)
@@ -83,18 +118,33 @@ enum Ratings {
 
     /// Записує оцінку в усі файли кадру (напр. IMG_0001.CR3 + IMG_0001.JPG).
     static func write(_ mark: PhotoMark, to files: [URL]) throws {
-        var sidecarDone = Set<URL>()
-        for url in files {
-            let side = sidecar(for: url)
-            // RAW — завжди супутник. Якщо поряд уже є .xmp (від RAW-пари) — оновлюємо і його.
-            if ImageLoader.isRaw(url) || FileManager.default.fileExists(atPath: side.path) {
-                if sidecarDone.insert(side).inserted { try writeSidecar(mark, to: side) }
-                if ImageLoader.isRaw(url) { continue }
+        guard let first = files.first else { return }
+        let raw = files.first(where: ImageLoader.isRaw)
+        let photo = files.first { !ImageLoader.isRaw($0) }
+        guard files.count == 1 || (files.count == 2 && raw != nil && photo != nil) else {
+            throw Failure.unwritable(first)
+        }
+
+        // JPEG замінюємо останнім в обох порядках пари. Для відкату достатньо зберегти малий XMP.
+        let side = Sidecars().owned(by: raw ?? first)
+        var undo: (() throws -> Void)?
+        if let side, raw != nil || FileManager.default.fileExists(atPath: side.path) {
+            undo = try writeSidecar(mark, to: side)
+        } else if let raw {
+            throw Failure.ambiguous(sidecar(for: raw))
+        }
+        guard let photo else { return }
+        do {
+            if try writeEmbedded(mark, to: photo) { return }
+            if raw != nil { throw Failure.unreadable(photo) }
+            guard let side else { throw Failure.ambiguous(sidecar(for: photo)) }
+            if undo == nil { _ = try writeSidecar(mark, to: side) }
+        } catch {
+            let cause = error
+            do { try undo?() } catch {
+                throw Failure.rollback(cause, error)
             }
-            if !(try writeEmbedded(mark, to: url)), sidecarDone.insert(side).inserted {
-                // Формат, у який ImageIO не вміє писати без перекодування, — тоді супутник
-                try writeSidecar(mark, to: side)
-            }
+            throw cause
         }
     }
 
@@ -102,13 +152,15 @@ enum Ratings {
 
     private static let xmpNS = "http://ns.adobe.com/xap/1.0/"
 
-    private static func writeSidecar(_ mark: PhotoMark, to url: URL) throws {
+    private static func writeSidecar(_ mark: PhotoMark, to url: URL) throws -> () throws -> Void {
+        var original: Data?
         var text: String
         do {
             let data = try Data(contentsOf: url)
             // Наявний файл (напр. від Lightroom з налаштуваннями проявки) — міняємо лише
             // xmp:Rating і xmp:Label, решту лишаємо як є.
             guard let existing = String(data: data, encoding: .utf8) else { throw Failure.unreadable(url) }
+            original = data
             text = existing
         } catch {
             // Навіть обірване символічне посилання не можна замінювати новим XMP.
@@ -134,10 +186,21 @@ enum Ratings {
         // Наш власний супутник без оцінки і мітки більше не потрібен
         if mark == PhotoMark(), text.contains("x:xmptk=\"fstn view\""),
            CGImageMetadataCreateFromXMPData(data as CFData) == nil {
-            if FileManager.default.fileExists(atPath: url.path) { try? FileManager.default.removeItem(at: url) }
-            return
+            guard let original else { return {} }
+            try FileManager.default.removeItem(at: url)
+            return { try original.write(to: url, options: .withoutOverwriting) }
         }
+        if original == data { return {} }
         do { try data.write(to: url, options: .atomic) } catch { throw Failure.unwritable(url) }
+        return {
+            // Під час запису JPEG інша програма могла змінити XMP.
+            guard try Data(contentsOf: url) == data else { throw Failure.unwritable(url) }
+            if let original {
+                try original.write(to: url, options: .atomic)
+            } else {
+                try FileManager.default.removeItem(at: url)
+            }
+        }
     }
 
     /// Ставить або прибирає xmp:<name> у тексті XMP (атрибут або елемент).
