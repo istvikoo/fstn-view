@@ -30,6 +30,11 @@ jobs:
           fi
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
 
+      - name: Run regression tests
+        run: |
+          swiftc $(find Sources/FstnView -name '*.swift' ! -name main.swift) Tests/main.swift -o "$RUNNER_TEMP/fstn-check"
+          "$RUNNER_TEMP/fstn-check"
+
       - name: Build
         run: ./build.sh
 

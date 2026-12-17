@@ -275,6 +275,28 @@ func checkRatingRollback() throws {
 }
 try checkRatingRollback()
 
+func checkUpdateDigest() throws {
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: file) }
+    try Data("abc".utf8).write(to: file)
+    let valid = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    try Updater.verify(file, digest: valid)
+    try Updater.verify(file, digest: valid.uppercased())
+    let invalid: [String?] = [nil, "", "sha512:" + valid.dropFirst(7), String(valid.dropLast()), valid.dropLast() + "g"]
+    for digest in invalid {
+        do {
+            try Updater.verify(file, digest: digest)
+            preconditionFailure("Некоректна SHA-256")
+        } catch { precondition((error as NSError).code == 3) }
+    }
+    try Data("abcd".utf8).write(to: file)
+    do {
+        try Updater.verify(file, digest: valid)
+        preconditionFailure("Підмінений архів")
+    } catch { precondition((error as NSError).code == 2) }
+}
+try checkUpdateDigest()
+
 // Повний RAW має завантажуватись повторно, навіть коли прев’ю залишилось у кеші.
 func checkDevelopedZoom(_ url: URL) {
     let loader = ImageLoader.shared

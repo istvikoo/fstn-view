@@ -196,8 +196,12 @@ final class Updater {
     }
 
     /// Звіряє завантажений файл з контрольною сумою з GitHub — пошкоджений або підмінений архів не встановлюємо.
-    private static func verify(_ file: URL, digest: String?) throws {
-        guard let digest = digest?.lowercased(), digest.hasPrefix("sha256:") else { return }
+    static func verify(_ file: URL, digest: String?) throws {
+        guard let digest = digest?.lowercased(), digest.hasPrefix("sha256:"),
+              digest.utf8.count == 71, digest.dropFirst(7).allSatisfy({ $0.isHexDigit }) else {
+            throw NSError(domain: "Updater", code: 3, userInfo: [NSLocalizedDescriptionKey:
+                L("Для оновлення немає коректної контрольної суми SHA-256. Автоматичне встановлення зупинено.")])
+        }
         let data = try Data(contentsOf: file, options: .mappedIfSafe)
         let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         guard actual == digest.dropFirst("sha256:".count) else {

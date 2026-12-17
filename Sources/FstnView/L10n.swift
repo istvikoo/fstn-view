@@ -122,6 +122,7 @@ private let english: [String: String] = [
     "Не вдалося прочитати «%@»": "Could not read “%@”",
     "Неможливо однозначно визначити власника «%@»": "Cannot determine which photo owns “%@”",
     "Не вдалося відновити XMP": "Could not restore XMP",
+    "Для оновлення немає коректної контрольної суми SHA-256. Автоматичне встановлення зупинено.": "The update has no valid SHA-256 checksum. Automatic installation has stopped.",
     "Не вдалося записати «%@»": "Could not write “%@”",
     "Вписати у вікно (0)": "Fit to Window (0)",
     "Реальний розмір 100% (Z)": "Actual Size 100% (Z)",
