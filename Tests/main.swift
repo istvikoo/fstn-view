@@ -308,7 +308,7 @@ func checkForeignXMP() throws {
     try Data().write(to: raw)
     let ns = "http://ns.adobe.com/xap/1.0/"
     func rate(_ descriptions: String, _ mark: PhotoMark) throws -> String {
-        try Data("<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>\(descriptions)</rdf:RDF></x:xmpmeta>".utf8).write(to: side)
+        try Data("<?xpacket begin='\u{FEFF}' id='W5M0MpCehiHzreSzNTczkc9d'?>\n<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>\(descriptions)</rdf:RDF></x:xmpmeta>\n<?xpacket end='w'?>".utf8).write(to: side)
         try Ratings.write(mark, to: [raw])
         precondition(Ratings.read(raw) == mark)
         return try String(contentsOf: side, encoding: .utf8)

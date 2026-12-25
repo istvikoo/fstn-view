@@ -107,10 +107,15 @@ enum Ratings {
         return mark(from: meta)
     }
 
-    /// ImageIO не читає XMP, де обгортка в одинарних лапках (так пише ExifTool). Міняємо їх лише для читання.
+    /// Готує XMP лише для читання: ImageIO не розуміє одинарних лапок в обгортці (так пише ExifTool),
+    /// а на macOS 15 — ще й рядків <?xpacket …?> навколо неї.
     private static func metadata(_ xmp: Data) -> CGImageMetadata? {
-        let text = String(decoding: xmp, as: UTF8.self)
+        var text = String(decoding: xmp, as: UTF8.self)
             .replacingOccurrences(of: "xmlns:x='adobe:ns:meta/'", with: "xmlns:x=\"adobe:ns:meta/\"")
+        if let start = text.range(of: "<x:xmpmeta"), let end = text.range(of: "</x:xmpmeta>", options: .backwards),
+           start.lowerBound < end.lowerBound {
+            text = String(text[start.lowerBound..<end.upperBound])
+        }
         return CGImageMetadataCreateFromXMPData(Data(text.utf8) as CFData)
     }
 
