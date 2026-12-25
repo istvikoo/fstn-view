@@ -297,6 +297,57 @@ func checkUpdateDigest() throws {
 }
 try checkUpdateDigest()
 
+// Чужі мітки, «відхилено» і різні стилі запису XMP.
+func checkForeignXMP() throws {
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: dir) }
+    let raw = dir.appendingPathComponent("IMG.DNG")
+    let side = Ratings.sidecar(for: raw)
+    try Data().write(to: raw)
+    let ns = "http://ns.adobe.com/xap/1.0/"
+    func rate(_ descriptions: String, _ mark: PhotoMark) throws -> String {
+        try Data("<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>\(descriptions)</rdf:RDF></x:xmpmeta>".utf8).write(to: side)
+        try Ratings.write(mark, to: [raw])
+        precondition(Ratings.read(raw) == mark)
+        return try String(contentsOf: side, encoding: .utf8)
+    }
+    let purple = try rate("<rdf:Description xmlns:xmp='\(ns)' xmp:Label=\"Purple\" xmp:Rating=\"2\"/>", PhotoMark(rating: 4))
+    precondition(purple.contains("xmp:Label=\"Purple\""))
+    let rejected = try rate("<rdf:Description xmlns:xmp='\(ns)' xmp:Rating='-1'/>", PhotoMark(label: .red))
+    precondition(rejected.contains("xmp:Rating='-1'"))
+    let exifTool = "<rdf:Description rdf:about='' xmlns:dc='http://purl.org/dc/elements/1.1/'><dc:format>x</dc:format></rdf:Description>"
+        + "<rdf:Description rdf:about='' xmlns:xmp='\(ns)'><xmp:CreatorTool>t</xmp:CreatorTool></rdf:Description>"
+    for old in [exifTool, "<rdf:Description xmlns:xap='\(ns)' xap:Rating='2'/>", "<rdf:Description xmlns:xmp='\(ns)' xmp:Rating='2'/>",
+                "<rdf:Description xmlns:xmp='\(ns)'><xmp:Rating>2</xmp:Rating></rdf:Description>"] {
+        _ = try rate(old, PhotoMark(rating: 4, label: .blue))
+        _ = try rate(old, PhotoMark())
+    }
+
+    // Оцінка всередині PNG: після прибирання не повертається
+    let png = dir.appendingPathComponent("embedded.png")
+    let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: "Resources/AppIcon.png") as CFURL, nil)!
+    let meta = CGImageMetadataCreateMutable()
+    CGImageMetadataSetValueWithPath(meta, nil, "xmp:Rating" as CFString, "3" as CFString)
+    let dest = CGImageDestinationCreateWithURL(png as CFURL, "public.png" as CFString, 1, nil)!
+    CGImageDestinationAddImageAndMetadata(dest, CGImageSourceCreateImageAtIndex(source, 0, nil)!, meta, nil)
+    precondition(CGImageDestinationFinalize(dest) && Ratings.read(png).rating == 3)
+    for rating in [0, 5, 0] {
+        try Ratings.write(PhotoMark(rating: rating), to: [png])
+        precondition(Ratings.read(png).rating == rating)
+    }
+
+    // JPEG за посиланням: оцінка йде в сам файл, посилання лишається
+    let jpg = dir.appendingPathComponent("real.jpg"), link = dir.appendingPathComponent("link.jpg")
+    try fm.copyItem(at: URL(fileURLWithPath: "docs/screenshot.jpg"), to: jpg)
+    try fm.createSymbolicLink(at: link, withDestinationURL: jpg)
+    try Ratings.write(PhotoMark(rating: 5), to: [link])
+    let target = try fm.destinationOfSymbolicLink(atPath: link.path)
+    precondition(target == jpg.path && Ratings.read(jpg).rating == 5)
+}
+try checkForeignXMP()
+
 // Повний RAW має завантажуватись повторно, навіть коли прев’ю залишилось у кеші.
 func checkDevelopedZoom(_ url: URL) {
     let loader = ImageLoader.shared

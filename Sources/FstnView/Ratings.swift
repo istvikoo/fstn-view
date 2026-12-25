@@ -93,14 +93,25 @@ enum Ratings {
     static func read(_ url: URL, sidecars: Sidecars = Sidecars()) -> PhotoMark {
         if hasSidecarCandidate(url),
            let side = sidecars.owned(by: url),
-           let data = try? Data(contentsOf: side), let meta = CGImageMetadataCreateFromXMPData(data as CFData) {
+           let data = try? Data(contentsOf: side), let meta = metadata(data) {
             return mark(from: meta)
         }
+        return readEmbedded(url)
+    }
+
+    private static func readEmbedded(_ url: URL) -> PhotoMark {
         // Фото ще в хмарі — не завантажуємо його заради оцінки (лише .xmp поруч, якщо є)
         guard !ImageLoader.isCloudOnly(url),
               let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
               let meta = CGImageSourceCopyMetadataAtIndex(source, 0, nil) else { return PhotoMark() }
         return mark(from: meta)
+    }
+
+    /// ImageIO не читає XMP, де обгортка в одинарних лапках (так пише ExifTool). Міняємо їх лише для читання.
+    private static func metadata(_ xmp: Data) -> CGImageMetadata? {
+        let text = String(decoding: xmp, as: UTF8.self)
+            .replacingOccurrences(of: "xmlns:x='adobe:ns:meta/'", with: "xmlns:x=\"adobe:ns:meta/\"")
+        return CGImageMetadataCreateFromXMPData(Data(text.utf8) as CFData)
     }
 
     private static func mark(from meta: CGImageMetadata) -> PhotoMark {
@@ -129,7 +140,7 @@ enum Ratings {
         let side = Sidecars().owned(by: raw ?? first)
         var undo: (() throws -> Void)?
         if let side, raw != nil || FileManager.default.fileExists(atPath: side.path) {
-            undo = try writeSidecar(mark, to: side)
+            undo = try writeSidecar(mark, to: side, of: raw ?? first)
         } else if let raw {
             throw Failure.ambiguous(sidecar(for: raw))
         }
@@ -138,7 +149,7 @@ enum Ratings {
             if try writeEmbedded(mark, to: photo) { return }
             if raw != nil { throw Failure.unreadable(photo) }
             guard let side else { throw Failure.ambiguous(sidecar(for: photo)) }
-            if undo == nil { _ = try writeSidecar(mark, to: side) }
+            if undo == nil { _ = try writeSidecar(mark, to: side, of: photo) }
         } catch {
             let cause = error
             do { try undo?() } catch {
@@ -152,7 +163,7 @@ enum Ratings {
 
     private static let xmpNS = "http://ns.adobe.com/xap/1.0/"
 
-    private static func writeSidecar(_ mark: PhotoMark, to url: URL) throws -> () throws -> Void {
+    private static func writeSidecar(_ mark: PhotoMark, to url: URL, of photo: URL) throws -> () throws -> Void {
         var original: Data?
         var text: String
         do {
@@ -178,14 +189,18 @@ enum Ratings {
 
             """
         }
-        text = setProperty("Rating", mark.rating > 0 ? String(mark.rating) : nil, in: text)
-        text = setProperty("Label", mark.label?.rawValue, in: text)
+        text = apply(mark, to: text)
+        // Порожній супутник не читається, і повернулась би оцінка з самого фото: пишемо явний нуль
+        if mark == PhotoMark(), metadata(Data(text.utf8)) == nil,
+           readEmbedded(photo) != PhotoMark() {
+            text = setProperty("Rating", "0", in: text)
+        }
 
         // Перевіряємо, що файл лишився правильним XMP і містить саме те, що ми записали
         guard verify(text, has: mark), let data = text.data(using: .utf8) else { throw Failure.unwritable(url) }
         // Наш власний супутник без оцінки і мітки більше не потрібен
         if mark == PhotoMark(), text.contains("x:xmptk=\"fstn view\""),
-           CGImageMetadataCreateFromXMPData(data as CFData) == nil {
+           metadata(data) == nil {
             guard let original else { return {} }
             try FileManager.default.removeItem(at: url)
             return { try original.write(to: url, options: .withoutOverwriting) }
@@ -203,13 +218,29 @@ enum Ratings {
         }
     }
 
+    /// Міняє лише те, що відрізняється: мітки й оцінки, яких ми не показуємо
+    /// (фіолетова, власна назва, «відхилено» −1), лишаються у файлі.
+    private static func apply(_ mark: PhotoMark, to text: String) -> String {
+        let old = metadata(Data(text.utf8)).map { self.mark(from: $0) } ?? PhotoMark()
+        var text = text
+        if old.rating != mark.rating {
+            text = setProperty("Rating", mark.rating > 0 ? String(mark.rating) : nil, in: text)
+        }
+        if old.label != mark.label { text = setProperty("Label", mark.label?.rawValue, in: text) }
+        return text
+    }
+
     /// Ставить або прибирає xmp:<name> у тексті XMP (атрибут або елемент).
+    /// Префікс беремо з файлу: старі програми пишуть xap: замість xmp:.
     private static func setProperty(_ name: String, _ value: String?, in text: String) -> String {
         var text = text
-        let attribute = "\\s*xmp:\(name)=\"[^\"]*\""
-        let element = "\\s*<xmp:\(name)>[^<]*</xmp:\(name)>"
-        let attrNew = value.map { "\n   xmp:\(name)=\"\($0)\"" } ?? ""
-        let elemNew = value.map { "\n   <xmp:\(name)>\($0)</xmp:\(name)>" } ?? ""
+        let declaration = "xmlns:[\\w.-]+\\s*=\\s*[\"']\(NSRegularExpression.escapedPattern(for: xmpNS))[\"']"
+        let prefix = text.range(of: declaration, options: .regularExpression)
+            .map { text[$0].dropFirst("xmlns:".count).prefix { $0 != "=" && !$0.isWhitespace } }.map(String.init) ?? "xmp"
+        let attribute = "\\s+\(prefix):\(name)\\s*=\\s*(\"[^\"]*\"|'[^']*')"
+        let element = "\\s*<\(prefix):\(name)>[^<]*</\(prefix):\(name)>"
+        let attrNew = value.map { "\n   \(prefix):\(name)=\"\($0)\"" } ?? ""
+        let elemNew = value.map { "\n   <\(prefix):\(name)>\($0)</\(prefix):\(name)>" } ?? ""
         if text.range(of: attribute, options: .regularExpression) != nil {
             return text.replacingOccurrences(of: attribute, with: attrNew, options: .regularExpression)
         }
@@ -218,7 +249,11 @@ enum Ratings {
         }
         guard value != nil, let open = text.range(of: "<rdf:Description") else { return text }
         var insert = attrNew
-        if !text.contains("xmlns:xmp=") { insert = "\n   xmlns:xmp=\"\(xmpNS)\"" + insert }
+        // Простір імен може бути оголошений лише в іншому rdf:Description (так пише ExifTool)
+        let tag = text[open.lowerBound...].prefix { $0 != ">" }
+        if tag.range(of: "xmlns:\(prefix)\\s*=", options: .regularExpression) == nil {
+            insert = "\n   xmlns:\(prefix)=\"\(xmpNS)\"" + insert
+        }
         text.insert(contentsOf: insert, at: open.upperBound)
         return text
     }
@@ -229,7 +264,8 @@ enum Ratings {
 
     /// Міняє лише блок XMP усередині JPEG, решта файлу (EXIF з даними камери, MPF, саме зображення)
     /// лишається байт у байт. false — це не JPEG, тоді пишемо .xmp-супутник.
-    private static func writeEmbedded(_ mark: PhotoMark, to url: URL) throws -> Bool {
+    private static func writeEmbedded(_ mark: PhotoMark, to photo: URL) throws -> Bool {
+        let url = photo.resolvingSymlinksInPath()       // підміняємо сам файл, а не посилання на нього
         var bytes: Data
         do {
             let file = try FileHandle(forReadingFrom: url)
@@ -266,8 +302,7 @@ enum Ratings {
             guard mark != PhotoMark() else { return true }      // нічого прибирати
             packet = emptyPacket
         }
-        packet = setProperty("Rating", mark.rating > 0 ? String(mark.rating) : nil, in: packet)
-        packet = setProperty("Label", mark.label?.rawValue, in: packet)
+        packet = apply(mark, to: packet)
         guard verify(packet, has: mark) else { throw Failure.unwritable(url) }
 
         let payload = xmpHeader + Array(packet.utf8)
@@ -311,8 +346,8 @@ enum Ratings {
     /// що тегів оцінки в тексті вже немає.
     private static func verify(_ text: String, has mark: PhotoMark) -> Bool {
         guard let data = text.data(using: .utf8) else { return false }
-        if let meta = CGImageMetadataCreateFromXMPData(data as CFData) { return self.mark(from: meta) == mark }
-        return mark == PhotoMark() && !text.contains("xmp:Rating") && !text.contains("xmp:Label")
+        if let meta = metadata(data) { return self.mark(from: meta) == mark }
+        return mark == PhotoMark() && !text.contains(":Rating") && !text.contains(":Label")
     }
 
     private static func size(of source: CGImageSource) -> [Int]? {
