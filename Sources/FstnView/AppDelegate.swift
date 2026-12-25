@@ -42,6 +42,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
+    /// Не виходимо, поки пишеться оцінка або переносяться файли. Якщо тим часом з'явилась помилка — лишаємось.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let writes = ViewerWindowController.fileWrites
+        if writes.wait(timeout: .now()) == .success { return .terminateNow }
+        let window = controller?.window
+        let sheet = window?.attachedSheet
+        writes.notify(queue: .main) {
+            sender.reply(toApplicationShouldTerminate: window?.attachedSheet == nil || window?.attachedSheet === sheet)
+        }
+        return .terminateLater
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) { controller?.refreshIfChanged() }
+
     // MARK: - Дії меню
 
     @objc func openDocument(_ sender: Any?) {

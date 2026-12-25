@@ -20,7 +20,7 @@ struct ImageInfo {
     let url: URL
     let pixelSize: CGSize
     let fileSize: Int64?
-    private let modified: Date?
+    let modified: Date?
     private let created: Date?
     private let typeName: String?
     private let frames: Int
@@ -37,7 +37,9 @@ struct ImageInfo {
         var h = intValue(props[kCGImagePropertyPixelHeight]) ?? 0
         let orientation = intValue(props[kCGImagePropertyOrientation]) ?? 1
         if (5...8).contains(orientation) { swap(&w, &h) }
-        let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .creationDateKey])
+        var fresh = url
+        fresh.removeAllCachedResourceValues()       // файл могли змінити, відколи URL запам'ятав його дату
+        let values = try? fresh.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .creationDateKey])
         return ImageInfo(
             url: url,
             pixelSize: CGSize(width: w, height: h),

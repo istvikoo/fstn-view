@@ -77,6 +77,18 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
     /// Оцінки й мітки кадрів (прочитані з XMP), щоб не читати файл щоразу.
     private var marks: [URL: PhotoMark] = [:]
     nonisolated static let fileQueue = DispatchQueue(label: "fstn.files", qos: .userInitiated)
+    /// Незавершені зміни файлів — вихід із програми чекає на них.
+    nonisolated static let fileWrites = DispatchGroup()
+    /// Оцінки для показу читаємо окремо, щоб повільний диск не затримував Delete, M і запис оцінок.
+    private let markQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "FstnView.marks"
+        q.maxConcurrentOperationCount = 1
+        q.qualityOfService = .userInitiated
+        return q
+    }()
+    /// Спільний список папки для читання оцінок (лише в markQueue).
+    private var markSidecars = Ratings.Sidecars()
     /// Зум, з яким показати наступне фото (гортання в збільшеному вигляді).
     private var pendingView: ImageCanvasView.ViewState?
     private let loader = ImageLoader.shared
@@ -210,7 +222,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         if openedFolder != folder.standardizedFileURL { rotations = [:] }
         openedFolder = folder.standardizedFileURL
         isNetworkFolder = ImageLoader.isNetworkVolume(folder)
+        markQueue.cancelAllOperations()
         markReads.removeAll()
+        markSidecars = Ratings.Sidecars()
         marks = [:]                 // оцінки могли змінити в іншій програмі — читаємо заново
         // Дерево папок читає диск — оновлюємо його вже після того, як фото з'явилось
         DispatchQueue.main.async { [weak self] in self?.folderPanel.setCurrentFolder(folder) }
@@ -241,11 +255,10 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
                         self.showCurrent()
                     }
                 } else {
-                    let path = url.standardizedFileURL.path
                     let name = url.lastPathComponent
                     // Шлях могли дати з іншим регістром літер, ніж на диску («RAW» замість «raw»):
                     // тоді шукаємо файл у списку за назвою
-                    let listed = list.first { $0.standardizedFileURL.path == path }
+                    let listed = list.first { $0.lastPathComponent == name }
                         ?? list.first { $0.lastPathComponent.compare(name, options: .caseInsensitive) == .orderedSame }
                     let same: (URL) -> Bool = { $0 == listed }
                     if listed != nil {
@@ -277,6 +290,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
     /// Те, що показано в неактивній половині (прев'ю), і чи там зараз оригінал.
     private var otherImage: LoadedImage?
     private var otherShowsFull = false
+    /// У неактивній половині — проявлений RAW (A), а не JPEG камери.
+    private var otherDeveloped = false
 
     /// ⌘+клік: показати фото праворуч від поточного. Повторно по іншому — замінити праве,
     /// по тому, що вже в порівнянні, — закрити порівняння.
@@ -300,6 +315,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         otherURL = files[index]
         otherImage = current ?? otherURL.flatMap { loader.cached($0) }
         otherShowsFull = showingFull && current != nil
+        otherDeveloped = rawShownFor == otherURL
         loadOtherIfNeeded()
         updateCompareLayout()
         stage.isSplit = true
@@ -324,7 +340,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
             exitCompare()
             return
         }
+        let developed = otherDeveloped
         otherURL = files.indices.contains(index) ? files[index] : nil
+        otherDeveloped = otherURL != nil && rawShownFor == otherURL
         otherImage = current ?? otherURL.flatMap { loader.cached($0) }
         otherShowsFull = showingFull && current != nil
         loadOtherIfNeeded()
@@ -333,6 +351,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         stage.right.isHighlighted = activeSide == 1
         index = i
         showCurrent(keepingView: canvas.viewState)
+        if developed, rawShownFor != other { toggleRawDevelop() }      // половина лишається проявленою
         window?.makeFirstResponder(canvas)
     }
 
@@ -370,6 +389,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
             guard let self, let image, self.comparing, self.otherURL == url, self.otherImage == nil else { return }
             self.otherImage = image
             self.otherShowsFull = false
+            self.otherDeveloped = false
             let passive = self.passiveCanvas
             passive.setRotation(self.rotations[url] ?? 0)
             passive.setImage(image.preview, size: image.displaySize, resetView: true)
@@ -389,9 +409,16 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
             guard !otherShowsFull else { return }
             otherShowsFull = true
             let url = other.url
-            loader.loadFull(url, slot: 1) { [weak self] image in
-                guard let self, let image, self.otherURL == url, self.otherShowsFull else { return }
+            let developed = otherDeveloped
+            let completion: (CGImage?) -> Void = { [weak self] image in
+                guard let self, let image, self.otherURL == url, self.otherShowsFull,
+                      self.otherDeveloped == developed else { return }
                 self.passiveCanvas.replaceImage(image)
+            }
+            if developed {
+                loader.loadDevelopedFull(pairedRaw[url] ?? url, completion: completion)
+            } else {
+                loader.loadFull(url, slot: 1, completion: completion)
             }
         } else if otherShowsFull {
             otherShowsFull = false
@@ -551,7 +578,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         embeddedShownFor = nil
         fullPrefetch?.cancel()
         loader.quickQueue.cancelAllOperations()
-        loader.cancelDeveloped(keeping: [])
+        var keepRaw = copyingRaws
+        if comparing, otherDeveloped, let other = otherURL { keepRaw.insert(pairedRaw[other] ?? other) }
+        loader.cancelDeveloped(keeping: keepRaw)
 
         if let hit = loader.cached(url) {
             display(hit, fromCache: true)
@@ -560,6 +589,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
                let dev = loader.cachedDeveloped(pairedRaw[url] ?? url) {
                 display(pairedRaw[url] == nil ? dev : dev.shown(as: url), fromCache: true, developed: true)
             }
+            refreshIfChanged()
         } else {
             let fromCloud = ImageLoader.isCloudOnly(url)
             let overNetwork = !fromCloud && isNetworkFolder
@@ -641,6 +671,56 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         preloadNeighbors()
     }
 
+    /// Фото змінили в іншій програмі — прибираємо старе з кешів і показуємо нове. Диск читаємо у фоні.
+    func refreshIfChanged() {
+        var urls = files.indices.contains(index) ? [files[index]] : []
+        if comparing, let otherURL { urls.append(otherURL) }
+        for url in urls {
+            let cached = ([url] + [pairedRaw[url]].compactMap { $0 }).flatMap { u in
+                [loader.cached(u), loader.cachedDeveloped(u)].compactMap { $0 }
+            }
+            guard !cached.isEmpty else { continue }
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let fresh = cached.map { FileStamp.read($0.url) }
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    let changed = zip(cached, fresh).filter { $1 != nil && $0.stamp != $1 }.map { $0.0.url }
+                    // Поки читали диск, інша перевірка могла вже оновити кеш
+                    let stale = Set(changed.filter { u in
+                        cached.contains { $0.url == u && (self.loader.cached(u) === $0 || self.loader.cachedDeveloped(u) === $0) }
+                    })
+                    guard !stale.isEmpty else { return }
+                    for u in stale {
+                        self.loader.forget(u)
+                        ThumbnailCache.shared.forget(u)
+                        if let i = self.files.firstIndex(of: u) { self.strip.refresh(i) }
+                    }
+                    self.marks[url] = nil
+                    self.markReads[url] = nil
+                    if self.files.indices.contains(self.index), self.files[self.index] == url {
+                        let developed = self.rawShownFor == url
+                        self.showCurrent(keepingView: self.canvas.viewState)
+                        if developed, self.rawShownFor != url { self.toggleRawDevelop() }
+                    } else if self.comparing, self.otherURL == url {
+                        self.otherImage = nil
+                        self.loadOtherIfNeeded()
+                    }
+                }
+            }
+        }
+    }
+
+    /// Оцінку записали в сам JPEG: зображення те саме, тож кеш лишається дійсним.
+    private func updateStamps(_ urls: [URL]) {
+        let cached = urls.compactMap { loader.cached($0) }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let fresh = cached.map { FileStamp.read($0.url) }
+            DispatchQueue.main.async {
+                for (image, stamp) in zip(cached, fresh) { if let stamp { image.stamp = stamp } }
+            }
+        }
+    }
+
     /// Перший етап: показати швидке прев'ю, поки декодується чітке.
     private func showQuick(_ quick: QuickPreview) {
         current = nil                     // щоб зум не взяв оригінал попереднього фото
@@ -666,7 +746,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         embeddedShownFor = embedded ? image.url : nil
         if !keepView { canvas.setRotation(rotations[image.url] ?? 0) }
         canvas.setImage(image.preview, size: image.displaySize, resetView: !keepView, keeping: keepView ? nil : pendingView)
-        // Оригінал для зуму вантажимо, лише якщо користувач затримався на фото (не під час швидкого гортання).
+        // Оригінал для зуму вантажимо, лише якщо користувач затримався на фото: це ~120 МБ на кадр 32 Мп.
         // Для проявленого RAW оригінал уже є.
         fullPrefetch?.cancel()
         let url = image.url
@@ -678,7 +758,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
                 self.loader.loadFull(url, completion: nil)
             }
             fullPrefetch = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
         }
         state.fileName = image.info.url.lastPathComponent
         state.info = infoWithPair(image.info, for: image.url)
@@ -898,23 +978,32 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
     /// Файли кадру, яким ставиться оцінка: фото і його RAW/JPEG-пара.
     private func markTargets(_ url: URL) -> [URL] { [url] + companions(of: url) }
 
-    private var markReads: [URL: UUID] = [:]
+    private var markReads: [URL: Operation] = [:]
 
     private func loadMark(for url: URL) {
-        guard markReads[url] == nil else { return }
-        let request = UUID()
-        markReads[url] = request
-        let source = markSource(url)
-        Self.fileQueue.async { [weak self] in
-            let mark = Ratings.read(source)
+        let targets = markTargets(url)
+        guard markReads[url] == nil, transferring.isDisjoint(with: targets) else { return }
+        // Швидке гортання: оцінки фото, які вже проминули, не читаємо
+        let shown = [files.indices.contains(index) ? files[index] : nil, otherURL]
+        for (u, op) in markReads where !shown.contains(u) && !op.isExecuting && !op.isFinished {
+            op.cancel()
+            markReads[u] = nil
+        }
+        let source = markSource(url), sidecars = markSidecars
+        let request = BlockOperation()
+        request.addExecutionBlock { [weak self, weak request] in
+            let mark = Ratings.read(source, sidecars: sidecars)
             DispatchQueue.main.async {
-                guard let self, self.markReads[url] == request else { return }
+                guard let self, let request, self.markReads[url] === request else { return }
                 self.markReads[url] = nil
-                guard self.marks[url] == nil else { return }
+                // Під час перенесення файлу на місці немає — прочитане не є його оцінкою
+                guard self.marks[url] == nil, self.transferring.isDisjoint(with: targets) else { return }
                 self.marks[url] = mark
                 if self.files.indices.contains(self.index), self.files[self.index] == url || self.otherURL == url { self.updateOverlay() }
             }
         }
+        markReads[url] = request
+        markQueue.addOperation(request)
     }
 
     /// 1–5: поставити зірки. Повторне натискання тієї ж цифри — прибрати оцінку.
@@ -937,9 +1026,13 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
             switch result {
             case .success(let mark):
                 for u in targets { self.marks[u] = mark }
+                self.updateStamps(targets)
                 self.updateOverlay()
             case .failure(let error):
-                for u in targets { self.marks[u] = nil }
+                for u in targets {
+                    self.marks[u] = nil
+                    self.markReads[u] = nil          // могло прочитати ще не скасований запис
+                }
                 self.updateOverlay()
                 self.showError(L("Не вдалося зберегти оцінку"), error)
             }
@@ -949,7 +1042,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
     // Переміщення не має вклинитися між читанням оцінки та записом XMP.
     nonisolated static func enqueueMark(source: URL, targets: [URL], change: @escaping (inout PhotoMark) -> Void,
                                         completion: @escaping (Result<PhotoMark, Error>) -> Void) {
-        fileQueue.async {
+        fileQueue.async(group: fileWrites) {
             let result = Result {
                 var mark = Ratings.read(source)
                 change(&mark)
@@ -1066,9 +1159,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         return url == jpg ? [raw] : []
     }
 
-    /// «папка/ім'я без розширення» — однакове у RAW і JPEG одного кадру.
+    /// Ім'я без розширення — однакове у RAW і JPEG одного кадру. Усі файли списку — з однієї папки.
     private static func nameKey(_ url: URL) -> String {
-        url.deletingLastPathComponent().standardizedFileURL.path + "/" + url.deletingPathExtension().lastPathComponent.lowercased()
+        url.deletingPathExtension().lastPathComponent.lowercased()
     }
 
     /// Звідки читати оцінку кадру: з RAW (його .xmp головний), інакше з самого файлу.
@@ -1087,12 +1180,16 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         let photos = framePhotos(url)
         guard transferring.isDisjoint(with: photos) else { return }
         transferring.formUnion(photos)
+        Self.fileWrites.enter()
         Self.fileQueue.async { [weak self] in
           let group = Ratings.Sidecars().includingSidecars(photos)
           // recycle повертається до завершення операції. Призупиняємо тільки файлову чергу.
           Self.fileQueue.suspend()
           NSWorkspace.shared.recycle(group) { [weak self] trashed, error in
-            defer { Self.fileQueue.resume() }
+            defer {
+                Self.fileQueue.resume()
+                Self.fileWrites.leave()
+            }
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.transferring.subtract(photos)
@@ -1145,7 +1242,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
     private func deletePermanently(_ url: URL, group: [URL]) {
         guard transferring.isDisjoint(with: group) else { return }
         transferring.formUnion(group)
-        Self.fileQueue.async { [weak self] in
+        Self.fileQueue.async(group: Self.fileWrites) { [weak self] in
             var removed = Set<URL>()
             var failure: Error?
             for file in group {
@@ -1170,6 +1267,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
 
     /// Прибирає зі списку файли, яких у папці більше немає (видалені або переміщені), і показує наступне фото.
     private func removeFromList(_ removed: Set<URL>) {
+        markSidecars = Ratings.Sidecars()       // власник .xmp міг змінитися
         for u in removed {
             loader.forget(u)
             ThumbnailCache.shared.forget(u)
@@ -1211,7 +1309,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         // Поки триває відновлення, нові операції можуть доповнити стек.
         let position = undoStack.count - 1
         let group = undoStack[position]
-        Self.fileQueue.async { [weak self] in
+        Self.fileQueue.async(group: Self.fileWrites) { [weak self] in
             let result = Sorter.rollback(group, mode: .move)
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -1234,19 +1332,20 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         // Повертаємо у список, якщо переглядаємо ту саму папку
         let folder = first.deletingLastPathComponent().standardizedFileURL.path
         if openedFolder?.path == folder {
-            var list = allFiles
-            for u in restored where u.pathExtension.lowercased() != "xmp" && !list.contains(u) {
-                let name = u.lastPathComponent
-                let pos = list.firstIndex { $0.lastPathComponent.localizedStandardCompare(name) == .orderedDescending } ?? list.count
-                list.insert(u, at: pos)
-            }
-            allFiles = list
+            markSidecars = Ratings.Sidecars()
+            allFiles = Self.merging(restored.filter { $0.pathExtension.lowercased() != "xmp" }, into: allFiles)
             let shown = restored.first { files.contains($0) } ?? first
             index = files.firstIndex(of: shown) ?? 0
             showCurrent()
         } else {
             open(first)
         }
+    }
+
+    static func merging(_ restored: [URL], into list: [URL]) -> [URL] {
+        let known = Set(list)
+        return (list + restored.filter { !known.contains($0) })
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
     }
 
     // MARK: - Відсортовано (M / C, «Перемістити позначені…»)
@@ -1273,9 +1372,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         guard transferring.isDisjoint(with: photos) else { return }
         transferring.formUnion(photos)
         // Перенесення затягнулось (інший диск, хмара) — показуємо, що воно йде
-        let slow = DispatchWorkItem { [weak self] in self?.flash(mode == .move ? L("Переміщення…") : L("Копіювання…")) }
+        let slow = DispatchWorkItem { [weak self] in self?.flash(mode == .move ? L("Переміщення…") : L("Копіювання…"), sticky: true) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: slow)
-        Self.fileQueue.async { [weak self] in
+        Self.fileQueue.async(group: Self.fileWrites) { [weak self] in
             // Папку призначення і .xmp шукаємо тут, у фоні: на мережевому диску це звернення до сервера
             let folder = Sorter.destination(for: url)
             let result = Result { try Sorter.transfer(Ratings.Sidecars().includingSidecars(photos), to: folder, mode: mode) }
@@ -1291,6 +1390,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
                     self.flash(mode == .move ? L("Переміщено в «%@»", folder.lastPathComponent) : L("Скопійовано в «%@»", folder.lastPathComponent))
                     self.foldersChanged([folder, url.deletingLastPathComponent()])
                 case .failure(let error):
+                    self.flashText = nil
+                    self.updateOverlay()
                     if let rollback = error as? Sorter.RollbackFailure {
                         if mode == .move { self.recordMove(rollback.failures.map { $0.item }) }
                         self.foldersChanged([folder, url.deletingLastPathComponent()])
@@ -1310,7 +1411,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         let frames = files
         let missing = frames.filter { marks[$0] == nil }
         let sources = missing.map(markSource)
-        if !missing.isEmpty { flash(L("Читання оцінок…")) }
+        if !missing.isEmpty { flash(L("Читання оцінок…"), sticky: true) }
         Self.fileQueue.async { [weak self] in
             let sidecars = Ratings.Sidecars()
             let found = sources.map { Ratings.read($0, sidecars: sidecars) }
@@ -1412,8 +1513,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         guard !groups.isEmpty else { return }
         let busy = Set(groups.joined())
         transferring.formUnion(busy)
-        flash(mode == .move ? L("Переміщення…") : L("Копіювання…"))
-        Self.fileQueue.async { [weak self] in
+        flash(mode == .move ? L("Переміщення…") : L("Копіювання…"), sticky: true)
+        Self.fileQueue.async(group: Self.fileWrites) { [weak self] in
             var done: [Sorter.Transfer] = []
             var failure: (URL, Error)?
             var frameCount = 0
@@ -1573,9 +1674,11 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
     /// Коротке повідомлення в зеленому рядку («Скопійовано»).
     private var flashText: String?
 
-    private func flash(_ text: String) {
+    /// `sticky` — операція триває: напис лишається, поки його не замінить результат.
+    private func flash(_ text: String, sticky: Bool = false) {
         flashText = text
         updateOverlay()
+        if sticky { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             guard let self, self.flashText == text else { return }
             self.flashText = nil
@@ -1595,21 +1698,37 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         guard files.indices.contains(index) else { return }
         let url = files[index]
         let rotation = rotations[url] ?? 0
-        let developed = rawShownFor == url ? loader.developedFull(pairedRaw[url] ?? url) : nil
-        flash(L("Копіювання…"))
+        flash(L("Копіювання…"), sticky: true)
+        guard rawShownFor == url else { return copyJPEG(of: url, developed: nil, rotation: rotation) }
+        // Повний RAW міг уже вийти з кешу, хоча прев'ю на екрані, — тоді проявляємо ще раз
+        let raw = pairedRaw[url] ?? url
+        copyingRaws.insert(raw)
+        loader.loadDevelopedFull(raw) { [weak self] full in
+            guard let self else { return }
+            self.copyingRaws.remove(raw)
+            guard let full else { return self.copyFailed() }
+            self.copyJPEG(of: url, developed: full, rotation: rotation)
+        }
+    }
+
+    /// RAW, які проявляються для копіювання: гортання їх не скасовує.
+    private var copyingRaws = Set<URL>()
+
+    private func copyJPEG(of url: URL, developed: CGImage?, rotation: Int) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let jpeg = Clipboard.jpegData(for: url, developed: developed, rotation: rotation)
             DispatchQueue.main.async {
                 guard let self else { return }
-                if let jpeg {
-                    Clipboard.write(jpeg: jpeg)
-                    self.flash(L("Скопійовано"))
-                } else {
-                    NSSound.beep()
-                    self.flash(L("Не вдалося скопіювати"))
-                }
+                guard let jpeg else { return self.copyFailed() }
+                Clipboard.write(jpeg: jpeg)
+                self.flash(L("Скопійовано"))
             }
         }
+    }
+
+    private func copyFailed() {
+        NSSound.beep()
+        flash(L("Не вдалося скопіювати"))
     }
 
     // MARK: - Поворот, Finder, інша програма

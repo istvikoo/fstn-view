@@ -348,6 +348,24 @@ func checkForeignXMP() throws {
 }
 try checkForeignXMP()
 
+func checkFileStamp() throws {
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".jpg")
+    defer { try? FileManager.default.removeItem(at: file) }
+    let data = try Data(contentsOf: URL(fileURLWithPath: "docs/screenshot.jpg"))
+    try data.write(to: file)
+    let image = ImageLoader.decodePreview(url: file, maxPixel: 200)!
+    precondition(FileStamp.read(file) == image.stamp)
+    try (data + [0]).write(to: file)
+    precondition(FileStamp.read(file) != image.stamp)
+    precondition(ImageLoader.decodePreview(url: file, maxPixel: 200)!.stamp == FileStamp.read(file))
+    try FileManager.default.removeItem(at: file)
+    precondition(FileStamp.read(file) == nil)
+}
+try checkFileStamp()
+
+let names = { (list: [Int]) in list.map { URL(fileURLWithPath: "/IMG_\($0).CR3") } }
+precondition(ViewerWindowController.merging(names([10, 2, 3]), into: names([1, 3, 9, 11])) == names([1, 2, 3, 9, 10, 11]))
+
 // Повний RAW має завантажуватись повторно, навіть коли прев’ю залишилось у кеші.
 func checkDevelopedZoom(_ url: URL) {
     let loader = ImageLoader.shared

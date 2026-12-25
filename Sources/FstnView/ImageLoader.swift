@@ -10,6 +10,8 @@ final class LoadedImage {
     /// Розмір оригіналу в пікселях (з урахуванням орієнтації).
     let displaySize: CGSize
     let info: ImageInfo
+    /// Дата й розмір файлу, з якого це декодовано.
+    var stamp: FileStamp
     @MainActor var cachedHistogram: Histogram?
     let decodeTime: Double
     /// RAW, у якого вбудований JPEG замалий (напр. Sony ARW — 1616 px), тому показано проявлений RAW.
@@ -22,6 +24,7 @@ final class LoadedImage {
         self.preview = preview
         self.displaySize = displaySize
         self.info = info
+        self.stamp = FileStamp(modified: info.modified, size: info.fileSize)
         self.decodeTime = decodeTime
     }
 
@@ -31,6 +34,19 @@ final class LoadedImage {
     func shown(as url: URL) -> LoadedImage {
         LoadedImage(url: url, preview: preview, displaySize: displaySize, info: info,
                     decodeTime: decodeTime)
+    }
+}
+
+struct FileStamp: Equatable {
+    let modified: Date?
+    let size: Int64?
+
+    /// Читає диск. nil — файлу немає або він недоступний.
+    static func read(_ url: URL) -> FileStamp? {
+        var url = url
+        url.removeAllCachedResourceValues()
+        guard let v = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]) else { return nil }
+        return FileStamp(modified: v.contentModificationDate, size: v.fileSize.map { Int64($0) })
     }
 }
 
@@ -290,7 +306,10 @@ final class ImageLoader {
         rawCache.removeObject(forKey: url as NSURL)
         rawFullCache.removeObject(forKey: url as NSURL)
         pending.removeValue(forKey: url)?.op.cancel()
-        rawPending.removeValue(forKey: url)?.op.cancel()
+        if let entry = rawPending.removeValue(forKey: url) {
+            entry.op.cancel()
+            entry.callbacks.forEach { $0(nil) }
+        }
         for (slot, request) in fullPendings where request.url == url {
             request.op.cancel()
             fullPendings[slot] = nil
