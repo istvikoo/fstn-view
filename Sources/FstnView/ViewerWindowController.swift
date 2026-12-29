@@ -1180,16 +1180,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         let photos = framePhotos(url)
         guard transferring.isDisjoint(with: photos) else { return }
         transferring.formUnion(photos)
-        Self.fileWrites.enter()
-        Self.fileQueue.async { [weak self] in
-          let group = Ratings.Sidecars().includingSidecars(photos)
-          // recycle повертається до завершення операції. Призупиняємо тільки файлову чергу.
-          Self.fileQueue.suspend()
-          NSWorkspace.shared.recycle(group) { [weak self] trashed, error in
-            defer {
-                Self.fileQueue.resume()
-                Self.fileWrites.leave()
-            }
+        Self.recycle(photos) { [weak self] group, trashed, error in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.transferring.subtract(photos)
@@ -1206,7 +1197,25 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
                 }
                 self.removeFromList(Set(moved.map { $0.original }))
             }
-          }
+        }
+    }
+
+    /// Переміщує фото з їхніми .xmp у Кошик у порядку файлової черги. Черга стоїть до кінця операції.
+    /// completion отримує всі файли кадру і приходить не з головного потоку.
+    nonisolated static func recycle(_ photos: [URL], completion: @escaping ([URL], [URL: URL], Error?) -> Void) {
+        fileWrites.enter()
+        fileQueue.async {
+            let group = Ratings.Sidecars().includingSidecars(photos)
+            // recycle повертається до завершення операції. Призупиняємо тільки файлову чергу.
+            fileQueue.suspend()
+            // Відповідь приходить на чергу виклику: з призупиненої fileQueue вона не прийшла б ніколи
+            DispatchQueue.global(qos: .userInitiated).async {
+                NSWorkspace.shared.recycle(group) { trashed, error in
+                    completion(group, trashed, error)
+                    fileQueue.resume()
+                    fileWrites.leave()
+                }
+            }
         }
     }
 

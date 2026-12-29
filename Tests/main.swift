@@ -40,6 +40,31 @@ func checkMarkBeforeMove() throws {
 }
 try checkMarkBeforeMove()
 
+// Після Кошика приходить відповідь, а файлова черга працює далі.
+func checkRecycle() throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let photo = folder.appendingPathComponent("fstn-check-\(UUID().uuidString).jpg")
+    try Data([1]).write(to: photo)
+    let answered = DispatchSemaphore(value: 0)
+    ViewerWindowController.recycle([photo]) { _, trashed, _ in
+        trashed.values.forEach { try? FileManager.default.removeItem(at: $0) }
+        answered.signal()
+    }
+    let deadline = Date().addingTimeInterval(15)
+    var done = false
+    while !done && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        done = answered.wait(timeout: .now()) == .success
+    }
+    precondition(done)
+    let next = DispatchSemaphore(value: 0)
+    ViewerWindowController.fileQueue.async { next.signal() }
+    precondition(next.wait(timeout: .now() + 5) == .success)
+}
+try checkRecycle()
+
 func checkUnreadableSidecar() throws {
     let fm = FileManager.default
     let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
